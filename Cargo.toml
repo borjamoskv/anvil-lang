@@ -4,7 +4,19 @@ version = "0.6.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Anvil — A programming language where trust doesn't compile."
-license = "MIT"
+# See LICENSE for the MIT text and SOVEREIGN_LICENSE.md for the component terms.
+license-file = "SOVEREIGN_LICENSE.md"
+exclude = [
+    "/agents-archi-mvp/",
+    "/check_mail.scpt",
+    "/inbound_sentinel.py",
+    "/run_sentinel.sh",
+    "/send_report.py",
+    "/sentinel.sb",
+    "/tools/create_super_mail.py",
+    "/tools/mail_sentinel.py",
+    "/tools/send_via_api.py",
+]
 authors = ["BorjaMoskv"]
 repository = "https://github.com/borjamoskv/anvil-lang"
 homepage = "https://github.com/borjamoskv/anvil-lang"
