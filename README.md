@@ -55,6 +55,6 @@ This repository contains two licensing documents. [LICENSE](LICENSE) contains th
 
 Some paths in the component document predate the current source layout. The source map above is for navigation only. If a file combines components or falls outside the listed categories, confirm its scope with the maintainer before redistribution. This summary does not amend either document.
 
-The root Cargo package excludes the independent Agents.Archi prototype and local mail automation scripts from its distribution manifest. Those files remain in the checkout.
+The root Cargo package excludes the independent Agents.Archi prototype and local mail automation scripts from its distribution manifest. Those files remain in the checkout. Before packaging, run `python3 tests/test_package_contents.py` from the repository root with Cargo available. This checks the actual file list, including both licensing documents, the parser grammar and the embedded front end.
 
 See [SECURITY.md](SECURITY.md) for reporting and [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.
