@@ -27,82 +27,79 @@ impl<'a> Calls<'a> {
 
     // Keep typed arithmetic intact until the array encoder has applied
     // element-width wrapping. Only lower effectful subexpressions here.
-    fn lower_element<'ctx>(
+    fn lower_element(
         &mut self,
-        ctx: &'ctx Context,
-        solver: &Solver<'ctx>,
+
+        solver: &Solver,
         expr: &mut Expr,
-        state: &mut BodyEncoding<'ctx>,
+        state: &mut BodyEncoding,
     ) -> Result<(), String> {
         match expr {
             Expr::ArrayLit(elements) => {
                 for e in elements {
-                    self.lower_element(ctx, solver, e, state)?;
+                    self.lower_element(solver, e, state)?;
                 }
                 Ok(())
             }
-            Expr::UnaryOp { operand, .. } => self.lower_element(ctx, solver, operand, state),
+            Expr::UnaryOp { operand, .. } => self.lower_element(solver, operand, state),
             Expr::BinOp { left, op, right } => {
-                self.lower_element(ctx, solver, left, state)?;
+                self.lower_element(solver, left, state)?;
                 if matches!(op, BinOp::And | BinOp::Or) && needs_lowering(right) {
-                    let lhs = arrays::Values::current(ctx, solver, state, self)
+                    let lhs = arrays::Values::current(solver, state, self)
                         .encode(left, &state.path)
                         .ok_or("Cannot encode array condition")?;
-                    let guard = lhs._eq(&BV::from_u64(
-                        ctx,
-                        u64::from(*op == BinOp::And),
-                        SOLVER_BV_WIDTH,
-                    ));
+                    let guard =
+                        lhs.eq(&BV::from_u64(u64::from(*op == BinOp::And), SOLVER_BV_WIDTH));
                     let old = state.path.clone();
-                    state.path = Bool::and(ctx, &[&old, &guard]);
-                    let result = self.lower_element(ctx, solver, right, state);
+                    state.path = Bool::and(&[&old, &guard]);
+                    let result = self.lower_element(solver, right, state);
                     state.path = old;
                     result
                 } else {
-                    self.lower_element(ctx, solver, right, state)
+                    self.lower_element(solver, right, state)
                 }
             }
-            _ => self.lower(ctx, solver, expr, state),
+            _ => self.lower(solver, expr, state),
         }
     }
 
-    pub(super) fn lower<'ctx>(
+    pub(super) fn lower(
         &mut self,
-        ctx: &'ctx Context,
-        solver: &Solver<'ctx>,
+
+        solver: &Solver,
         expr: &mut Expr,
-        state: &mut BodyEncoding<'ctx>,
+        state: &mut BodyEncoding,
     ) -> Result<(), String> {
         match expr {
             Expr::BinOp { left, op, right } => {
-                self.lower(ctx, solver, left, state)?;
+                self.lower(solver, left, state)?;
                 if matches!(op, BinOp::And | BinOp::Or) && needs_lowering(right) {
-                    let lhs = condition_to_z3(ctx, left, &state.current_vars, &state.signed_vars)
+                    let lhs = condition_to_z3(left, &state.current_vars, &state.signed_vars)
                         .ok_or("Cannot model the left operand of a short-circuit call")?;
                     let guard = if *op == BinOp::And { lhs } else { lhs.not() };
                     let previous = state.path.clone();
-                    state.path = Bool::and(ctx, &[&previous, &guard]);
-                    let result = self.lower(ctx, solver, right, state);
+                    state.path = Bool::and(&[&previous, &guard]);
+                    let result = self.lower(solver, right, state);
                     state.path = previous;
                     result?;
                 } else {
-                    self.lower(ctx, solver, right, state)?;
+                    self.lower(solver, right, state)?;
                 }
                 if matches!(op, BinOp::Div | BinOp::Mod)
                     && (state.wide_return
                         || state.var_types.values().any(|t| *t == Type::U256)
                         || !state.maps.is_empty())
                 {
-                    let rhs = expr_to_z3(ctx, right, &state.current_vars, &state.signed_vars)
+                    let rhs = expr_to_z3(right, &state.current_vars, &state.signed_vars)
                         .ok_or("Unknown divisor")?;
-                    maps::nonzero(ctx, solver, &state.path, &rhs)?;
+                    maps::nonzero(solver, &state.path, &rhs)?;
                 }
             }
             Expr::ArrayLit(_) => {
-                self.lower_element(ctx, solver, expr, state)?;
+                self.lower_element(solver, expr, state)?;
                 let ty = infer_expr_type_for_verifier(expr, &state.var_types)
                     .ok_or("Unknown array element type")?;
-                let value = arrays::Values::current(ctx, solver, state, self)
+                let value = arrays::Values::current(solver, state, self)
                     .encode(expr, &state.path)
                     .ok_or("Cannot encode array elements or prove a nonzero divisor")?;
                 state.fresh_counter += 1;
@@ -116,9 +113,9 @@ impl<'a> Calls<'a> {
                 let mut keys = Vec::new();
                 for index in indices {
                     let mut key = index.clone();
-                    self.lower(ctx, solver, &mut key, state)?;
+                    self.lower(solver, &mut key, state)?;
                     keys.push(
-                        expr_to_z3(ctx, &key, &state.current_vars, &state.signed_vars)
+                        expr_to_z3(&key, &state.current_vars, &state.signed_vars)
                             .ok_or("Cannot encode map key")?,
                     );
                 }
@@ -139,15 +136,15 @@ impl<'a> Calls<'a> {
                 state.var_types.insert(id.clone(), ty);
                 *expr = Expr::Ident(id);
             }
-            Expr::UnaryOp { operand, .. } => self.lower(ctx, solver, operand, state)?,
-            Expr::FieldAccess { object, .. } => self.lower(ctx, solver, object, state)?,
+            Expr::UnaryOp { operand, .. } => self.lower(solver, operand, state)?,
+            Expr::FieldAccess { object, .. } => self.lower(solver, object, state)?,
             Expr::Alloc { arena, value } => {
-                self.lower(ctx, solver, arena, state)?;
-                self.lower(ctx, solver, value, state)?;
+                self.lower(solver, arena, state)?;
+                self.lower(solver, value, state)?;
             }
             Expr::FnCall { name, args } => {
                 for arg in args.iter_mut() {
-                    self.lower(ctx, solver, arg, state)?;
+                    self.lower(solver, arg, state)?;
                 }
                 let Some(function) = self.env.functions.get(name) else {
                     return Ok(());
@@ -162,7 +159,7 @@ impl<'a> Calls<'a> {
                 }
                 self.expanded.set(self.expanded.get() + 1);
                 self.stack.push(name.clone());
-                let result = self.apply(ctx, solver, function, args, state);
+                let result = self.apply(solver, function, args, state);
                 self.stack.pop();
                 *expr = Expr::Ident(result?);
             }
@@ -171,13 +168,13 @@ impl<'a> Calls<'a> {
         Ok(())
     }
 
-    fn apply<'ctx>(
+    fn apply(
         &mut self,
-        ctx: &'ctx Context,
-        solver: &Solver<'ctx>,
+
+        solver: &Solver,
         function: &FnDef,
         args: &[Expr],
-        caller: &mut BodyEncoding<'ctx>,
+        caller: &mut BodyEncoding,
     ) -> Result<String, String> {
         let name = &function.name;
         let scalar = Type::is_map_atom;
@@ -215,12 +212,12 @@ impl<'a> Calls<'a> {
                 types.insert(param.name.clone(), param.ty.clone());
                 continue;
             }
-            let value = expr_to_z3(ctx, arg, &caller.current_vars, &caller.signed_vars)
+            let value = expr_to_z3(arg, &caller.current_vars, &caller.signed_vars)
                 .ok_or_else(|| format!("Cannot model argument '{}' of '{name}'", param.name))?;
             vars.insert(param.name.clone(), value);
             types.insert(param.name.clone(), param.ty.clone());
         }
-        bind_constants(ctx, self.env, &mut vars, &mut types)?;
+        bind_constants(self.env, &mut vars, &mut types)?;
         let signed: HashSet<_> = types
             .iter()
             .filter(|(_, ty)| type_is_signed(ty.map_parts().1))
@@ -235,7 +232,6 @@ impl<'a> Calls<'a> {
                 .filter(|inv| !invariant_uses_post(&inv.expr)),
         ) {
             let condition = invariant_to_z3(
-                ctx,
                 arrays::Bindings::new(solver, &types, self).guarded(&caller.path),
                 &inv.expr,
                 &vars,
@@ -253,17 +249,16 @@ impl<'a> Calls<'a> {
                 return Err(format!("Cannot prove precondition of call to '{name}'"));
             }
         }
-        let result = caller.fresh_bv(ctx, "$call");
+        let result = caller.fresh_bv("$call");
         let key = format!("$call.{}", caller.fresh_counter);
         let outputs = HashMap::from([("result".into(), result.clone())]);
-        let mut frame =
-            BodyEncoding::new(ctx, true, vars, types, signed, caller.struct_sizes.clone());
+        let mut frame = BodyEncoding::new(true, vars, types, signed, caller.struct_sizes.clone());
         frame.wide_return = *ret == Type::U256;
         frame.maps = inputs;
-        frame.outputs = maps::initial(ctx, &frame.var_types)?;
+        frame.outputs = maps::initial(&frame.var_types)?;
         frame.path = caller.path.clone();
         frame.fresh_counter = caller.fresh_counter;
-        encode_block(ctx, solver, &function.body, &mut frame, &outputs, self);
+        encode_block(solver, &function.body, &mut frame, &outputs, self);
         caller.fresh_counter = frame.fresh_counter;
         if !frame.failures.is_empty() {
             return Err(format!("Call to '{name}': {}", frame.failures.join(", ")));
@@ -284,20 +279,19 @@ impl<'a> Calls<'a> {
     }
 }
 
-pub(super) fn bind_constants<'ctx>(
-    ctx: &'ctx Context,
+pub(super) fn bind_constants(
     env: &TypeEnv,
-    vars: &mut HashMap<String, BV<'ctx>>,
+    vars: &mut HashMap<String, BV>,
     types: &mut HashMap<String, Type>,
 ) -> Result<(), String> {
     for (name, id) in &env.sequence_ids {
-        vars.insert(name.clone(), BV::from_u64(ctx, *id, SOLVER_BV_WIDTH));
+        vars.insert(name.clone(), BV::from_u64(*id, SOLVER_BV_WIDTH));
     }
     for (name, constant) in &env.constants {
         if vars.contains_key(name) {
             continue;
         }
-        let value = expr_to_z3(ctx, &constant.value, vars, &HashSet::new())
+        let value = expr_to_z3(&constant.value, vars, &HashSet::new())
             .ok_or_else(|| format!("Cannot model constant '{name}'"))?;
         vars.insert(name.clone(), value);
         types.insert(name.clone(), constant.ty.clone());

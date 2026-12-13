@@ -171,7 +171,7 @@ async fn verify_contract(
                     status: "AUTHORIZATION_REQUIRED".to_string(),
                     message: "Every /v1/verify request requires a valid x-exergy-key.".to_string(),
                     certificate_hash: None,
-                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    timestamp: crate::evidence::timestamp(),
                 }),
             )
                 .into_response();
@@ -185,7 +185,7 @@ async fn verify_contract(
                     message: "Authentication backend is unavailable. Verification was not run."
                         .to_string(),
                     certificate_hash: None,
-                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    timestamp: crate::evidence::timestamp(),
                 }),
             )
                 .into_response();
@@ -199,7 +199,7 @@ async fn verify_contract(
                 status: "REJECTED".to_string(),
                 message: "Unsupported Media Type: expected application/json.".to_string(),
                 certificate_hash: None,
-                timestamp: chrono::Utc::now().to_rfc3339(),
+                timestamp: crate::evidence::timestamp(),
             }),
         )
             .into_response();
@@ -217,7 +217,7 @@ async fn verify_contract(
                     status: "PAYLOAD_TOO_LARGE".to_string(),
                     message: "Payload Too Large: request body exceeds the 50KB source limit plus JSON envelope allowance.".to_string(),
                     certificate_hash: None,
-                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    timestamp: crate::evidence::timestamp(),
                 }),
             )
                 .into_response();
@@ -236,7 +236,7 @@ async fn verify_contract(
                     status: "REJECTED".to_string(),
                     message: format!("Invalid JSON: {}", e),
                     certificate_hash: None,
-                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    timestamp: crate::evidence::timestamp(),
                 }),
             )
                 .into_response();
@@ -261,7 +261,7 @@ async fn verify_contract(
                 message: "Payload Too Large: source_code exceeds the 50KB strict limit."
                     .to_string(),
                 certificate_hash: None,
-                timestamp: chrono::Utc::now().to_rfc3339(),
+                timestamp: crate::evidence::timestamp(),
             }),
         )
             .into_response();
@@ -281,7 +281,7 @@ async fn verify_contract(
                     status: "REJECTED".to_string(),
                     message: format!("Parse Error: {}", e),
                     certificate_hash: None,
-                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    timestamp: crate::evidence::timestamp(),
                 })).into_response();
             }
         };
@@ -296,7 +296,7 @@ async fn verify_contract(
                 status: "REJECTED".to_string(),
                 message: "Type Check Error: Mismatched types or undefined variables.".to_string(),
                 certificate_hash: None,
-                timestamp: chrono::Utc::now().to_rfc3339(),
+                timestamp: crate::evidence::timestamp(),
             })).into_response();
         }
 
@@ -313,7 +313,7 @@ async fn verify_contract(
                     status: "REJECTED".to_string(),
                     message: "Verification Failed: no verification obligations found. Add invariants before requesting a certificate.".to_string(),
                     certificate_hash: None,
-                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    timestamp: crate::evidence::timestamp(),
                 })).into_response();
             }
 
@@ -326,7 +326,7 @@ async fn verify_contract(
                     status: "Z3_RESOURCE_EXHAUSTED".to_string(),
                     message: format!("Z3 exhausted its solver limit before completing verification. No certificate was issued. {}", detail),
                     certificate_hash: None,
-                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    timestamp: crate::evidence::timestamp(),
                 })).into_response();
                 }
             }
@@ -338,7 +338,7 @@ async fn verify_contract(
                 status: "REJECTED".to_string(),
                 message: "Verification Failed: Invariants could not be proven mathematically.".to_string(),
                 certificate_hash: None,
-                timestamp: chrono::Utc::now().to_rfc3339(),
+                timestamp: crate::evidence::timestamp(),
             }).into_response();
         }
 
@@ -362,7 +362,7 @@ async fn verify_contract(
             status: "VERIFIED".to_string(),
             message: "Code mathematically proven. Cryptographic certificate issued.".to_string(),
             certificate_hash: Some(format!("0x{}", hex_hash)),
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: crate::evidence::timestamp(),
         }).into_response()
     }.instrument(span).await
 }
@@ -504,7 +504,7 @@ async fn build_contract(
                     status: "AUTHORIZATION_REQUIRED".to_string(),
                     message: "Every /v1/build request requires a valid x-exergy-key.".to_string(),
                     output_code: None,
-                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    timestamp: crate::evidence::timestamp(),
                 }),
             )
                 .into_response();
@@ -518,7 +518,7 @@ async fn build_contract(
                     message: "Authentication backend is unavailable. Build was not run."
                         .to_string(),
                     output_code: None,
-                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    timestamp: crate::evidence::timestamp(),
                 }),
             )
                 .into_response();
@@ -532,7 +532,7 @@ async fn build_contract(
                 status: "REJECTED".to_string(),
                 message: "Unsupported Media Type: expected application/json.".to_string(),
                 output_code: None,
-                timestamp: chrono::Utc::now().to_rfc3339(),
+                timestamp: crate::evidence::timestamp(),
             }),
         )
             .into_response();
@@ -550,7 +550,7 @@ async fn build_contract(
                     status: "PAYLOAD_TOO_LARGE".to_string(),
                     message: "Payload Too Large: request body exceeds the 50KB source limit plus JSON envelope allowance.".to_string(),
                     output_code: None,
-                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    timestamp: crate::evidence::timestamp(),
                 }),
             )
                 .into_response();
@@ -569,7 +569,7 @@ async fn build_contract(
                     status: "REJECTED".to_string(),
                     message: format!("Invalid JSON: {}", e),
                     output_code: None,
-                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    timestamp: crate::evidence::timestamp(),
                 }),
             )
                 .into_response();
@@ -594,7 +594,7 @@ async fn build_contract(
                 message: "Payload Too Large: source_code exceeds the 50KB strict limit."
                     .to_string(),
                 output_code: None,
-                timestamp: chrono::Utc::now().to_rfc3339(),
+                timestamp: crate::evidence::timestamp(),
             }),
         )
             .into_response();
@@ -613,7 +613,7 @@ async fn build_contract(
                     status: "REJECTED".to_string(),
                     message: format!("Parse Error: {}", e),
                     output_code: None,
-                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    timestamp: crate::evidence::timestamp(),
                 })).into_response();
             }
         };
@@ -627,7 +627,7 @@ async fn build_contract(
                 status: "REJECTED".to_string(),
                 message: "Type Check Error: Mismatched types or undefined variables.".to_string(),
                 output_code: None,
-                timestamp: chrono::Utc::now().to_rfc3339(),
+                timestamp: crate::evidence::timestamp(),
             })).into_response();
         }
 
@@ -642,7 +642,7 @@ async fn build_contract(
                 status: "REJECTED".to_string(),
                 message: "Build Failed: Invariants could not be proven mathematically. Transpilation aborted.".to_string(),
                 output_code: None,
-                timestamp: chrono::Utc::now().to_rfc3339(),
+                timestamp: crate::evidence::timestamp(),
             })).into_response();
         }
 
@@ -655,7 +655,7 @@ async fn build_contract(
                     counter!("anvil_build_result", "status" => "rejected", "reason" => "generation_failed").increment(1);
                     return (StatusCode::UNPROCESSABLE_ENTITY, Json(BuildContractResponse {
                         status:"REJECTED".into(), message:reason,output_code:None,
-                        timestamp: chrono::Utc::now().to_rfc3339(),
+                        timestamp: crate::evidence::timestamp(),
                     })).into_response();
                 }
             }
@@ -673,7 +673,7 @@ async fn build_contract(
             status: "VERIFIED".to_string(),
             message: format!("Code proven. Successfully transpiled to {}.", payload.target),
             output_code: Some(output_code),
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: crate::evidence::timestamp(),
         }).into_response()
     }.instrument(span).await
 }

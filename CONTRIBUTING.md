@@ -6,7 +6,7 @@ Thank you for your interest in contributing to Anvil — a formally verified pro
 
 ### Prerequisites
 
-1. **Rust** (stable, ≥ 1.85)
+1. **Rust** (stable, ≥ 1.94)
    ```bash
    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
    rustup default stable

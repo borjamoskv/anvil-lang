@@ -1,10 +1,10 @@
 use super::*;
 
-pub(super) type Maps<'ctx> = HashMap<String, MapValue<'ctx>>;
+pub(super) type Maps = HashMap<String, MapValue>;
 
 #[derive(Clone)]
-pub(super) struct MapValue<'ctx> {
-    pub data: Array<'ctx>,
+pub(super) struct MapValue {
+    pub data: Array,
     pub ty: Type,
 }
 
@@ -18,8 +18,8 @@ fn atom_bits(ty: &Type) -> Option<u32> {
     }
 }
 
-impl<'ctx> MapValue<'ctx> {
-    pub fn new(ctx: &'ctx Context, ty: &Type, empty: bool) -> Result<Self, String> {
+impl MapValue {
+    pub fn new(ty: &Type, empty: bool) -> Result<Self, String> {
         let (keys, leaf) = ty.map_parts();
         let width = keys
             .iter()
@@ -27,11 +27,11 @@ impl<'ctx> MapValue<'ctx> {
             .filter(|n| *n > 0)
             .ok_or("Expected scalar or sequence map keys")?;
         let bits = atom_bits(leaf).ok_or("Expected a scalar or sequence map value")?;
-        let domain = Sort::bitvector(ctx, width);
+        let domain = Sort::bitvector(width);
         let data = if empty {
-            Array::const_array(ctx, &domain, &BV::from_u64(ctx, 0, bits))
+            Array::const_array(&domain, &BV::from_u64(0, bits))
         } else {
-            Array::fresh_const(ctx, "map", &domain, &Sort::bitvector(ctx, bits))
+            Array::fresh_const("map", &domain, &Sort::bitvector(bits))
         };
         Ok(Self {
             data,
@@ -40,7 +40,7 @@ impl<'ctx> MapValue<'ctx> {
     }
 
     // Concatenation is injective for a fixed sequence of key widths.
-    pub fn key(&self, indices: Vec<BV<'ctx>>) -> Option<BV<'ctx>> {
+    pub fn key(&self, indices: Vec<BV>) -> Option<BV> {
         let (keys, _) = self.ty.map_parts();
         if indices.len() != keys.len() {
             return None;
@@ -51,7 +51,7 @@ impl<'ctx> MapValue<'ctx> {
             .reduce(|a, b| a.concat(&b))
     }
 
-    pub fn read(&self, key: &BV<'ctx>) -> Option<BV<'ctx>> {
+    pub fn read(&self, key: &BV) -> Option<BV> {
         let x = self.data.select(key).as_bv()?;
         let n = SOLVER_BV_WIDTH - x.get_size();
         Some(if n == 0 {
@@ -63,35 +63,27 @@ impl<'ctx> MapValue<'ctx> {
         })
     }
 
-    pub fn store(&mut self, key: &BV<'ctx>, v: &BV<'ctx>) {
+    pub fn store(&mut self, key: &BV, v: &BV) {
         let bits = atom_bits(self.ty.map_parts().1).unwrap();
         self.data = self.data.store(key, &v.extract(bits - 1, 0));
     }
 }
 
-pub(super) fn initial<'ctx>(
-    ctx: &'ctx Context,
-    types: &HashMap<String, Type>,
-) -> Result<Maps<'ctx>, String> {
+pub(super) fn initial(types: &HashMap<String, Type>) -> Result<Maps, String> {
     types
         .iter()
         .filter(|(_, t)| matches!(t, Type::Map(_, _)))
-        .map(|(n, t)| Ok((n.clone(), MapValue::new(ctx, t, false)?)))
+        .map(|(n, t)| Ok((n.clone(), MapValue::new(t, false)?)))
         .collect()
 }
 
-pub(super) fn nonzero<'ctx>(
-    ctx: &'ctx Context,
-    solver: &Solver<'ctx>,
-    path: &Bool<'ctx>,
-    value: &BV<'ctx>,
-) -> Result<(), String> {
+pub(super) fn nonzero(solver: &Solver, path: &Bool, value: &BV) -> Result<(), String> {
     if value.as_u64().is_some_and(|v| v != 0) {
         return Ok(());
     }
     solver.push();
     solver.assert(path);
-    solver.assert(&value._eq(&BV::from_u64(ctx, 0, value.get_size())));
+    solver.assert(&value.eq(&BV::from_u64(0, value.get_size())));
     let verdict = solver.check();
     solver.pop(1);
     if verdict != SatResult::Unsat {
@@ -100,10 +92,9 @@ pub(super) fn nonzero<'ctx>(
     Ok(())
 }
 
-pub(super) fn write<'ctx>(
-    ctx: &'ctx Context,
-    solver: &Solver<'ctx>,
-    state: &mut BodyEncoding<'ctx>,
+pub(super) fn write(
+    solver: &Solver,
+    state: &mut BodyEncoding,
     calls: &mut Calls<'_>,
     object: &str,
     indices: &[Expr],
@@ -112,13 +103,13 @@ pub(super) fn write<'ctx>(
 ) -> Result<(), String> {
     let mut keys = Vec::new();
     for mut key in indices.iter().cloned() {
-        calls.lower(ctx, solver, &mut key, state)?;
+        calls.lower(solver, &mut key, state)?;
         keys.push(
-            expr_to_z3(ctx, &key, &state.current_vars, &state.signed_vars)
+            expr_to_z3(&key, &state.current_vars, &state.signed_vars)
                 .ok_or("Cannot encode map key")?,
         );
     }
-    let rhs = expr_to_z3(ctx, value, &state.current_vars, &state.signed_vars)
+    let rhs = expr_to_z3(value, &state.current_vars, &state.signed_vars)
         .ok_or("Cannot encode map value")?;
     let map = state.maps.get_mut(object).ok_or("Unknown map")?;
     let key = map.key(keys).ok_or("Invalid map key")?;
@@ -126,7 +117,7 @@ pub(super) fn write<'ctx>(
     let ty = map.ty.map_parts().1;
     let signed = type_is_signed(ty);
     if matches!(op, AssignOp::DivAssign | AssignOp::ModAssign) {
-        nonzero(ctx, solver, &state.path, &rhs)?;
+        nonzero(solver, &state.path, &rhs)?;
     }
     let v = match op {
         AssignOp::Assign => rhs,

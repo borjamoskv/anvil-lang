@@ -2,6 +2,8 @@
 
 ## [0.7.0]
 
+Building from source now requires Rust 1.94 or newer. This release updates the Z3 and SQLite bindings and keeps a separate solver context and timeout for each function.
+
 - Build variable-length arrays from expressions, function results and map reads. Use strings and nested arrays as map keys or values.
 - Use division, remainder, shifts and comparisons in array elements. The verifier checks divisors on the paths where they are evaluated.
 - Compare initial and final map values in specifications and verify local function calls against their preconditions.

@@ -1,5 +1,4 @@
 use crate::evidence::ledger::LedgerEvent;
-use chrono::Utc;
 use sqlx::sqlite::SqlitePool;
 use uuid::Uuid;
 
@@ -46,7 +45,7 @@ pub async fn append_ledger_event(
     output_hash: String,
 ) -> Result<LedgerEvent, sqlx::Error> {
     let event_id = Uuid::new_v4().to_string();
-    let timestamp = Utc::now().to_rfc3339();
+    let timestamp = crate::evidence::timestamp();
 
     sqlx::query(
         "INSERT INTO traceability_ledger (event_id, metric_id, metric_value, parent_event_id, source_type, source_hash, transformation, output_hash, timestamp)

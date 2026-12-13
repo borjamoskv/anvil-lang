@@ -258,7 +258,7 @@ fn emit_cortex_manifest(
         "anvil_version": env!("CARGO_PKG_VERSION"),
         "source_file": source_file.to_string_lossy(),
         "timeout_ms": timeout_ms,
-        "timestamp": chrono::Utc::now().to_rfc3339(),
+        "timestamp": crate::evidence::timestamp(),
         "verifier": "anvil-z3",
         "fact_type": "anvil_verified_execution",
         "functions": functions,

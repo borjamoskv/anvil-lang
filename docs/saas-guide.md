@@ -302,7 +302,7 @@ RUST_LOG=info anvil saas --port 3000
 ### Dockerfile
 
 ```dockerfile
-FROM rust:1.85-bookworm AS builder
+FROM rust:1.94-bookworm AS builder
 
 RUN apt-get update && apt-get install -y libz3-dev pkg-config
 

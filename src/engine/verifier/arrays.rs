@@ -1,19 +1,15 @@
 use super::*;
 
 #[derive(Clone, Copy)]
-pub(super) struct Bindings<'a, 'ctx> {
-    pub solver: &'a Solver<'ctx>,
+pub(super) struct Bindings<'a> {
+    pub solver: &'a Solver,
     pub types: &'a HashMap<String, Type>,
     pub calls: &'a Calls<'a>,
-    pub guard: Option<&'a Bool<'ctx>>,
+    pub guard: Option<&'a Bool>,
 }
 
-impl<'a, 'ctx> Bindings<'a, 'ctx> {
-    pub fn new(
-        solver: &'a Solver<'ctx>,
-        types: &'a HashMap<String, Type>,
-        calls: &'a Calls<'a>,
-    ) -> Self {
+impl<'a> Bindings<'a> {
+    pub fn new(solver: &'a Solver, types: &'a HashMap<String, Type>, calls: &'a Calls<'a>) -> Self {
         Self {
             solver,
             types,
@@ -21,7 +17,7 @@ impl<'a, 'ctx> Bindings<'a, 'ctx> {
             guard: None,
         }
     }
-    pub fn guarded(self, guard: &'a Bool<'ctx>) -> Self {
+    pub fn guarded(self, guard: &'a Bool) -> Self {
         Self {
             guard: Some(guard),
             ..self
@@ -47,52 +43,41 @@ pub(super) fn uses_post(e: &Expr) -> bool {
 // Use a separate symbol namespace from ANVIL functions. Only instantiate
 // length and projections at terms encountered in this verification. A global
 // injection of arbitrary tuples into a finite bitvector would be inconsistent.
-fn symbol<'ctx>(ctx: &'ctx Context, name: String, args: &[BV<'ctx>]) -> Option<BV<'ctx>> {
-    let sort = Sort::bitvector(ctx, SOLVER_BV_WIDTH);
-    let f = FuncDecl::new(ctx, name, &vec![&sort; args.len()], &sort);
-    let args: Vec<_> = args.iter().map(|x| x as &dyn Ast<'ctx>).collect();
+fn symbol(name: String, args: &[BV]) -> Option<BV> {
+    let sort = Sort::bitvector(SOLVER_BV_WIDTH);
+    let f = FuncDecl::new(name, &vec![&sort; args.len()], &sort);
+    let args: Vec<_> = args.iter().map(|x| x as &dyn Ast).collect();
     f.apply(&args).as_bv()
 }
 
-fn construct<'ctx>(
-    ctx: &'ctx Context,
-    solver: &Solver<'ctx>,
-    values: &[BV<'ctx>],
-) -> Option<BV<'ctx>> {
-    let zero = BV::from_u64(ctx, 0, SOLVER_BV_WIDTH);
+fn construct(solver: &Solver, values: &[BV]) -> Option<BV> {
+    let zero = BV::from_u64(0, SOLVER_BV_WIDTH);
     if values.is_empty() {
         return Some(zero);
     }
     let n = values.len();
-    let result = symbol(ctx, format!("$array.make.{n}"), values)?;
-    let len = symbol(ctx, "$array.len".into(), std::slice::from_ref(&result))?;
-    solver.assert(&result._eq(&zero).not());
-    solver.assert(&len._eq(&BV::from_u64(ctx, n as u64, SOLVER_BV_WIDTH)));
+    let result = symbol(format!("$array.make.{n}"), values)?;
+    let len = symbol("$array.len".into(), std::slice::from_ref(&result))?;
+    solver.assert(&result.eq(&zero).not());
+    solver.assert(&len.eq(&BV::from_u64(n as u64, SOLVER_BV_WIDTH)));
     for (i, x) in values.iter().enumerate() {
-        let v = symbol(ctx, format!("$array.at.{i}"), std::slice::from_ref(&result))?;
-        solver.assert(&v._eq(x));
+        let v = symbol(format!("$array.at.{i}"), std::slice::from_ref(&result))?;
+        solver.assert(&v.eq(x));
     }
     Some(result)
 }
 
-pub(super) struct Values<'a, 'ctx> {
-    pub ctx: &'ctx Context,
-    pub bindings: Bindings<'a, 'ctx>,
-    pub pre: &'a HashMap<String, BV<'ctx>>,
-    pub post: &'a HashMap<String, BV<'ctx>>,
+pub(super) struct Values<'a> {
+    pub bindings: Bindings<'a>,
+    pub pre: &'a HashMap<String, BV>,
+    pub post: &'a HashMap<String, BV>,
     pub signed: &'a HashSet<String>,
-    pub maps: (&'a Maps<'ctx>, &'a Maps<'ctx>),
+    pub maps: (&'a Maps, &'a Maps),
 }
 
-impl<'a, 'ctx> Values<'a, 'ctx> {
-    pub fn current(
-        ctx: &'ctx Context,
-        solver: &'a Solver<'ctx>,
-        state: &'a BodyEncoding<'ctx>,
-        calls: &'a Calls<'a>,
-    ) -> Self {
+impl<'a> Values<'a> {
+    pub fn current(solver: &'a Solver, state: &'a BodyEncoding, calls: &'a Calls<'a>) -> Self {
         Self {
-            ctx,
             bindings: Bindings::new(solver, &state.var_types, calls),
             pre: &state.current_vars,
             post: &state.current_vars,
@@ -130,14 +115,13 @@ impl<'a, 'ctx> Values<'a, 'ctx> {
     // A logical expression can observe a map snapshot, never change it.
     // Bind evaluated arguments to a private caller and use the same local
     // function bodies, guards and precondition checks as executable code.
-    fn specification_call(&self, name: &str, args: &[Expr], path: &Bool<'ctx>) -> Option<BV<'ctx>> {
+    fn specification_call(&self, name: &str, args: &[Expr], path: &Bool) -> Option<BV> {
         let mut calls = self.bindings.calls.clone();
         let f = calls.env.functions.get(name)?;
         if args.len() != f.params.len() {
             return None;
         }
         let mut frame = BodyEncoding::new(
-            self.ctx,
             true,
             HashMap::new(),
             HashMap::new(),
@@ -172,7 +156,7 @@ impl<'a, 'ctx> Values<'a, 'ctx> {
             args: actuals,
         };
         calls
-            .lower(self.ctx, self.bindings.solver, &mut call, &mut frame)
+            .lower(self.bindings.solver, &mut call, &mut frame)
             .ok()?;
         let Expr::Ident(result) = call else {
             return None;
@@ -180,11 +164,10 @@ impl<'a, 'ctx> Values<'a, 'ctx> {
         frame.current_vars.remove(&result)
     }
 
-    pub fn encode(&self, e: &Expr, path: &Bool<'ctx>) -> Option<BV<'ctx>> {
-        let ctx = self.ctx;
+    pub fn encode(&self, e: &Expr, path: &Bool) -> Option<BV> {
         let solver = self.bindings.solver;
-        let zero = BV::from_u64(ctx, 0, SOLVER_BV_WIDTH);
-        let one = BV::from_u64(ctx, 1, SOLVER_BV_WIDTH);
+        let zero = BV::from_u64(0, SOLVER_BV_WIDTH);
+        let one = BV::from_u64(1, SOLVER_BV_WIDTH);
         match e {
             Expr::FnCall { name, args } => self.specification_call(name, args, path),
             Expr::ArrayLit(xs) => {
@@ -192,7 +175,7 @@ impl<'a, 'ctx> Values<'a, 'ctx> {
                     .iter()
                     .map(|x| self.encode(x, path))
                     .collect::<Option<Vec<_>>>()?;
-                construct(ctx, solver, &values)
+                construct(solver, &values)
             }
             Expr::Ident(n) => match n.strip_suffix('\'') {
                 Some(name) => self.post.get(name).cloned(),
@@ -226,8 +209,8 @@ impl<'a, 'ctx> Values<'a, 'ctx> {
                     crate::core::typechecker::array_operation(left, op, right, &|x| self.infer(x))?;
                 let a = self.encode(left, path)?;
                 if matches!(op, BinOp::And | BinOp::Or) {
-                    let evaluate = a._eq(if *op == BinOp::And { &one } else { &zero });
-                    let b = self.encode(right, &Bool::and(ctx, &[path, &evaluate]))?;
+                    let evaluate = a.eq(if *op == BinOp::And { &one } else { &zero });
+                    let b = self.encode(right, &Bool::and(&[path, &evaluate]))?;
                     return Some(evaluate.ite(&b, &a));
                 }
                 let b = self.encode(right, path)?;
@@ -245,7 +228,7 @@ impl<'a, 'ctx> Values<'a, 'ctx> {
                     BinOp::Div | BinOp::Mod => {
                         // The divisor may have wrapped to zero in a subexpression.
                         // Prove the guard before asking Z3 for a quotient or remainder.
-                        maps::nonzero(ctx, solver, path, &b).ok()?;
+                        maps::nonzero(solver, path, &b).ok()?;
                         let top = types.left.word_bits()? - 1;
                         let a = a.extract(top, 0);
                         let b = b.extract(top, 0);
@@ -263,13 +246,13 @@ impl<'a, 'ctx> Values<'a, 'ctx> {
                 };
                 normalize(&types.result, value)
             }
-            _ if e.is_sequence_literal() => expr_to_z3(ctx, e, self.pre, self.signed),
+            _ if e.is_sequence_literal() => expr_to_z3(e, self.pre, self.signed),
             _ => None,
         }
     }
 }
 
-fn normalize<'ctx>(ty: &Type, value: BV<'ctx>) -> Option<BV<'ctx>> {
+fn normalize(ty: &Type, value: BV) -> Option<BV> {
     let bits = ty.word_bits()?;
     if bits == SOLVER_BV_WIDTH {
         return Some(value);

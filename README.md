@@ -1,13 +1,13 @@
 # anvil-lang
 
 [![Anvil CI](https://github.com/borjamoskv/anvil-lang/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/borjamoskv/anvil-lang/actions/workflows/ci.yml)
-[Rust 2024 · minimum Rust 1.85](Cargo.toml) · [Component licensing](#component-licensing)
+[Rust 2024 · minimum Rust 1.94](Cargo.toml) · [Component licensing](#component-licensing)
 
 Anvil is an experimental systems language for expressing and checking contracts. The Rust compiler parses `.anv` programs and uses Z3 to check verification conditions. The [Lean project](Anvil.lean) contains separate formal models and proofs. A successful solver run covers the obligations encoded for that run. It does not certify the entire compiler, runtime or deployment.
 
 ## Quickstart
 
-Install Rust 1.85 or newer, Python 3.10 or newer, Z3 and SQLite development headers, Clang and LLVM. The Lean checks also require Elan and the [pinned Lean toolchain](lean-toolchain). Run the following from the repository root.
+Install Rust 1.94 or newer, Python 3.10 or newer, Z3 and SQLite development headers, Clang and LLVM. The Lean checks also require Elan and the [pinned Lean toolchain](lean-toolchain). Run the following from the repository root.
 
 ```sh
 scripts/ci-full.sh --list

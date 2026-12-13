@@ -4,7 +4,7 @@ This guide walks you through installing Anvil, verifying your first program, and
 
 ## Prerequisites
 
-- **Rust** ≥ 1.85 ([Install Rust](https://rustup.rs/))
+- **Rust** ≥ 1.94 ([Install Rust](https://rustup.rs/))
 - **Z3 SMT Solver** ≥ 4.8 (see [Z3 Installation Guide](z3-installation.md))
 
 ## Installation

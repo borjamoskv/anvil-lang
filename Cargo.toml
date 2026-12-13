@@ -2,7 +2,7 @@
 name = "anvil"
 version = "0.7.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.94"
 description = "Anvil — A programming language where trust doesn't compile."
 # See LICENSE for the MIT text and SOVEREIGN_LICENSE.md for the component terms.
 license-file = "SOVEREIGN_LICENSE.md"
@@ -33,7 +33,7 @@ pest = "2.7"
 pest_derive = "2.7"
 
 # SMT Solver for formal verification
-z3 = "0.12"
+z3 = "0.21.1"
 
 # CLI
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage"] }
@@ -57,9 +57,9 @@ axum = "0.7"
 sha2 = "0.10"
 sha3 = "0.10"
 hex = "0.4"
-chrono = "0.4"
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
-libsqlite3-sys = { version = "0.30.1", default-features = false, features = ["bundled_bindings"] }
+time = { version = "0.3", features = ["formatting"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite-unbundled"] }
+libsqlite3-sys = "0.40"
 
 # Observability
 tracing = "0.1"
