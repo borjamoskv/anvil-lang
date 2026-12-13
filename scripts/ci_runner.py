@@ -211,7 +211,11 @@ class Runner:
             "build-anvil": cargo + ["build", "--bin", "anvil"],
             "build-market": cargo + ["build", "--manifest-path", MARKET, "--bin", "proof-market"],
             "unit-anvil": cargo + ["test", "--bin", "anvil", "--", "--test-threads=1"],
-            "p2-semantics": cargo + ["test", "--test", "p2_semantics", "--test", "map_word", "--test", "variable_maps", "--test", "array_expressions", "--test", "array_operators", "--", "--test-threads=1"],
+            "p2-semantics": cargo + [
+                "test", "--test", "p0_semantics", "--test", "p1_semantics", "--test", "p2_semantics",
+                "--test", "map_word", "--test", "variable_maps", "--test", "array_expressions",
+                "--test", "array_operators", "--", "--test-threads=1",
+            ],
             "unit-market": cargo + ["test", "--manifest-path", MARKET, "--", "--test-threads=1"],
             "lean-kernel": [sys.executable, "-m", "unittest", "tests.test_lean_kernel_soundness", "tests.test_moloch_landauer_gate"],
             "release-anvil": cargo + ["build", "--release", "--bin", "anvil"],

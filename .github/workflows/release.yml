@@ -51,6 +51,15 @@ jobs:
       with:
         python-version: '3.10'
 
+    - name: Install Elan & Lean 4 toolchain
+      run: |
+        curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+        echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+        source "$HOME/.elan/env"
+        elan toolchain install "$(cat lean-toolchain)"
+        lean --version
+        lake --version
+
     - name: Run Full Checks
       run: scripts/ci-full.sh
 
@@ -61,30 +70,26 @@ jobs:
         name: release-check-logs
         path: cache/ci/
 
-    - name: Extract Version
-      id: version
-      run: echo "VERSION=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
-
-    - name: Extract Changelog
-      id: changelog
+    - name: Verify the release version and extract notes
       run: |
-        VERSION="${{ steps.version.outputs.VERSION }}"
-        # Extract section for this version from CHANGELOG.md
-        NOTES=$(sed -n "/^## \[${VERSION#v}\]/,/^## \[/p" CHANGELOG.md | head -n -1 | tail -n +2)
-        if [ -z "$NOTES" ]; then
-          NOTES="Release ${VERSION}"
-        fi
-        echo "NOTES<<EOF" >> $GITHUB_OUTPUT
-        echo "$NOTES" >> $GITHUB_OUTPUT
-        echo "EOF" >> $GITHUB_OUTPUT
+        set -euo pipefail
+        binary="$CARGO_TARGET_DIR/release/anvil"
+        version="$("$binary" --version | awk '{print $NF}')"
+        test "v$version" = "$GITHUB_REF_NAME"
+        awk -v header="## [$version]" '
+          /^## \[/ { if (found) exit; found = ($0 == header); next }
+          found { print }
+        ' CHANGELOG.md > release-notes.md
+        test -s release-notes.md
 
     - name: Create GitHub Release
       uses: softprops/action-gh-release@v3
       with:
-        body: ${{ steps.changelog.outputs.NOTES }}
+        body_path: release-notes.md
+        fail_on_unmatched_files: true
         files: |
           ${{ env.CARGO_TARGET_DIR }}/release/anvil
         draft: false
-        prerelease: ${{ contains(steps.version.outputs.VERSION, '-') }}
+        prerelease: ${{ contains(github.ref_name, '-') }}
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,6 +1,6 @@
 [package]
 name = "anvil"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Anvil — A programming language where trust doesn't compile."

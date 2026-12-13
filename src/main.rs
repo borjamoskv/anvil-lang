@@ -186,7 +186,11 @@ fn print_banner() {
     );
     eprintln!(
         "{}",
-        "  ║   v0.6.0  [PROPRIETARY // C5-DYNAMIC]     ║".bright_blue()
+        format!(
+            "  ║   v{:<7}[PROPRIETARY // C5-DYNAMIC]     ║",
+            env!("CARGO_PKG_VERSION")
+        )
+        .bright_blue()
     );
     eprintln!(
         "{}",
