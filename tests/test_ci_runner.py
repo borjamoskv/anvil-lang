@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.error
 from unittest.mock import MagicMock, patch
 from pathlib import Path
 
@@ -15,7 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts.ci_runner import PhaseFailure, Runner, rss_bytes, select_phases, test_groups
 from scripts.smoke_health import check_health
-from test_proof_market import Oracle, exit_on_signal
+from test_proof_market import Oracle, exit_on_signal, wait_for_oracle
 
 
 class CiRunnerTests(unittest.TestCase):
@@ -115,6 +116,31 @@ class CiRunnerTests(unittest.TestCase):
                     self.assertRaises(ValueError):
                 check_health("anvil")
             process.terminate.assert_called_once()
+
+    def test_oracle_waits_for_the_listener_before_accepting_requests(self) -> None:
+        process = MagicMock()
+        process.poll.return_value = None
+        refused = urllib.error.URLError(ConnectionRefusedError())
+        with patch("test_proof_market.urllib.request.urlopen", side_effect=[refused, MagicMock()]) as get, \
+                patch("test_proof_market.time.sleep") as delay:
+            wait_for_oracle(process, "http://127.0.0.1/health")
+        self.assertEqual(get.call_count, 2)
+        delay.assert_called_once_with(0.1)
+
+    def test_oracle_reports_http_failure_and_cleans_up(self) -> None:
+        process = MagicMock()
+        process.poll.return_value = None
+        error = urllib.error.HTTPError("http://127.0.0.1/health", 500, "error", {}, None)
+        with patch("test_proof_market.anvil_binary", return_value="anvil"), \
+                patch("test_proof_market.proof_market_binary", return_value="proof-market"), \
+                patch("test_proof_market.subprocess.Popen", return_value=process), \
+                patch("test_proof_market.urllib.request.urlopen", side_effect=error) as get, \
+                patch("test_proof_market.terminate_process") as terminate, \
+                self.assertRaises(urllib.error.HTTPError):
+            with Oracle({}):
+                self.fail("Failed health checks cannot signal readiness")
+        get.assert_called_once()
+        terminate.assert_called_once_with(process, signal.SIGTERM)
 
     def test_oracle_interrupted_during_startup_stops_detached_server(self) -> None:
         process = MagicMock()

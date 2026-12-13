@@ -42,7 +42,9 @@ def wait_for_oracle(process, health_url):
         try:
             with urllib.request.urlopen(health_url, timeout=0.25):
                 return
-        except (subprocess.TimeoutExpired, subprocess.SubprocessError):
+        except urllib.error.HTTPError:
+            raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
             time.sleep(0.1)
     raise TimeoutError("Proof Market process did not become healthy")
 
@@ -149,7 +151,7 @@ class Oracle:
         )
         try:
             wait_for_oracle(self.process, f"{self.base_url}/health")
-        except (RuntimeError, TimeoutError, SystemExit, KeyboardInterrupt):
+        except (RuntimeError, OSError, SystemExit, KeyboardInterrupt):
             self.__exit__(None, None, None)
             raise
         return self
