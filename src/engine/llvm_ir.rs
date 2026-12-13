@@ -6,15 +6,23 @@
 // Support for Structs, Arrays, and HashMaps via Alloca/Ptr.
 // ============================================================
 
+mod sequences;
 use crate::core::ast::*;
+use crate::core::typechecker::TypeEnv;
+use sequences::Sequences;
 use std::collections::HashMap;
 
-pub fn generate_llvm_ir(program: &Program) -> String {
+pub(super) fn generate_llvm_ir(
+    program: &Program,
+    env: &TypeEnv,
+    emitted: &mut Vec<String>,
+    symbols: &mut std::collections::HashSet<String>,
+) -> String {
     let struct_sizes = calculate_llvm_struct_sizes(program);
     let mut out = String::new();
     out.push_str("; ==========================================\n");
     out.push_str("; ANVIL DIRECT-SILICON JIT EMITTER v0.6\n");
-    out.push_str("; Math Proven by Z3. Zero Runtime Checks.\n");
+    out.push_str("; Verified functions with checked map growth and division.\n");
     out.push_str("; Architecture: eBPF / RISC-V / x86 Ready\n");
     out.push_str("; ==========================================\n\n");
     out.push_str("source_filename = \"anvil_module\"\n");
@@ -26,625 +34,943 @@ pub fn generate_llvm_ir(program: &Program) -> String {
     // 1. Emit Complex Structures (Structs)
     out.push_str("; --- Struct Definitions ---\n");
     for item in &program.items {
-        if let Item::Struct(s) = item {
-            out.push_str(&gen_llvm_struct(s));
+        match item {
+            Item::Struct(s) => out.push_str(&gen_llvm_struct(s)),
+            Item::Contract(c) if !c.state_vars.is_empty() => {
+                let fields = c
+                    .state_vars
+                    .iter()
+                    .map(|v| llvm_ty(&v.ty))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.push_str(&format!("%{}.State = type {{ {fields} }}\n", c.name));
+            }
+            Item::Const(c) => {
+                let value = match &env.constants[&c.name].value {
+                    Expr::IntLit(n) => n.to_string(),
+                    Expr::BigIntLit(n) => n.clone(),
+                    Expr::BoolLit(v) => v.to_string(),
+                    _ => unreachable!("constant resolution must produce a scalar literal"),
+                };
+                out.push_str(&format!(
+                    "@{} = internal constant {} {value}\n",
+                    c.name,
+                    llvm_ty(&c.ty)
+                ));
+            }
+            _ => {}
         }
     }
     out.push('\n');
 
+    let mut sequences = Sequences::default();
     // 2. Emit Functions
     for item in &program.items {
-        if let Item::Function(f) = item {
-            out.push_str(&gen_llvm_function(f, &struct_sizes));
+        match item {
+            Item::Function(f) => out.push_str(&gen_llvm_function(
+                f,
+                None,
+                &struct_sizes,
+                env,
+                emitted,
+                &mut sequences,
+            )),
+            Item::Contract(c) => {
+                for f in &c.functions {
+                    out.push_str(&gen_llvm_function(
+                        f,
+                        Some(c),
+                        &struct_sizes,
+                        env,
+                        emitted,
+                        &mut sequences,
+                    ));
+                }
+            }
+            _ => {}
         }
     }
 
+    sequences.emit(&mut out, symbols);
+    if out.contains("call ptr @malloc(") || out.contains("call void @free(") {
+        out.push_str("declare ptr @malloc(i64)\ndeclare void @free(ptr)\ndeclare void @llvm.memcpy.p0.p0.i64(ptr,ptr,i64,i1 immarg)\n");
+    }
     out
 }
 
 fn gen_llvm_struct(s: &StructDef) -> String {
-    let fields: Vec<String> = s
-        .fields
-        .iter()
-        .map(|f| gen_llvm_type(&Some(f.ty.clone())))
-        .collect();
+    let fields: Vec<String> = s.fields.iter().map(|f| llvm_ty(&f.ty)).collect();
     format!("%{} = type {{ {} }}\n", s.name, fields.join(", "))
 }
 
-fn gen_llvm_function(f: &FnDef, struct_sizes: &HashMap<String, usize>) -> String {
-    let mut out = String::new();
-    let mut vreg_counter = 1; // Virtual registers %1, %2, ...
-    let mut label_counter = 0; // Label counter for control flow
-    let mut var_types = std::collections::HashMap::new();
-    let mut arena_offsets = std::collections::HashMap::new();
-
-    // Signature
-    let ret_ty = gen_llvm_type(&f.return_type);
-    out.push_str(&format!("define {} @{}(", ret_ty, f.name));
-
-    let params: Vec<String> = f
+fn gen_llvm_function(
+    f: &FnDef,
+    contract: Option<&ContractDef>,
+    struct_sizes: &HashMap<String, usize>,
+    env: &TypeEnv,
+    emitted: &mut Vec<String>,
+    sequences: &mut Sequences,
+) -> String {
+    let ret = f.return_type.clone().unwrap_or(Type::Unit);
+    let mut params: Vec<_> = f
         .params
         .iter()
-        .map(|p| format!("{} %{}", gen_llvm_type(&Some(p.ty.clone())), p.name))
+        .map(|p| format!("{} %{}", llvm_ty(&p.ty), p.name))
         .collect();
-    out.push_str(&params.join(", "));
-    out.push_str(") {\nentry:\n");
+    let symbol = if let Some(c) = contract {
+        if !c.state_vars.is_empty() {
+            params.insert(0, "ptr %anvil.state".to_string());
+        }
+        emitted.push(format!("{}::{}", c.name, f.name));
+        format!("{}_{}", c.name, f.name)
+    } else {
+        emitted.push(f.name.clone());
+        f.name.clone()
+    };
+    let mut emitter = FunctionEmitter {
+        env,
+        out: format!(
+            "define {} @{}({}) {{\nentry:\n",
+            llvm_ty(&ret),
+            symbol,
+            params.join(", ")
+        ),
+        ret,
+        next: 0,
+        current: "entry".into(),
+        sequences,
+        owned: Vec::new(),
+        var_types: HashMap::new(),
+        slots: HashMap::new(),
+        arena_offsets: HashMap::new(),
+        struct_sizes,
+    };
+    for (name, constant) in &env.constants {
+        emitter.var_types.insert(name.clone(), constant.ty.clone());
+        emitter.slots.insert(name.clone(), format!("@{name}"));
+    }
+    if let Some(c) = contract {
+        for (index, field) in c.state_vars.iter().enumerate() {
+            emitter.sequences.register(&field.ty);
+            let ptr = emitter.emit(format!(
+                "getelementptr %{}.State, ptr %anvil.state, i32 0, i32 {index}",
+                c.name
+            ));
+            emitter
+                .var_types
+                .insert(field.name.clone(), field.ty.clone());
+            emitter.slots.insert(field.name.clone(), ptr);
+        }
+    }
+    for p in &f.params {
+        emitter.sequences.register(&p.ty);
+        let mut value = format!("%{}", p.name);
+        if p.ty.is_sequence() {
+            value = emitter.copy_sequence(&value);
+        }
+        emitter.bind(&p.name, p.ty.clone(), &value);
+    }
+    if !emitter.block(&f.body) && emitter.ret == Type::Unit {
+        emitter.cleanup(0);
+        emitter.out.push_str("  ret void\n");
+    }
+    emitter.out.push_str("}\n\n");
+    emitter.out
+}
 
-    // Allocate parameters on stack (alloca) for mutable access
-    for param in &f.params {
-        let ty_str = gen_llvm_type(&Some(param.ty.clone()));
-        out.push_str(&format!("  %_{} = alloca {}\n", param.name, ty_str));
-        out.push_str(&format!(
-            "  store {} %{}, ptr %_{}\n",
-            ty_str, param.name, param.name
+struct FunctionEmitter<'a> {
+    env: &'a TypeEnv,
+    out: String,
+    ret: Type,
+    next: usize,
+    current: String,
+    sequences: &'a mut Sequences,
+    owned: Vec<(String, Type)>,
+    var_types: HashMap<String, Type>,
+    slots: HashMap<String, String>,
+    arena_offsets: HashMap<String, usize>,
+    struct_sizes: &'a HashMap<String, usize>,
+}
+
+impl FunctionEmitter<'_> {
+    fn fresh(&mut self, prefix: &str) -> String {
+        self.next += 1;
+        format!("{prefix}.{}", self.next)
+    }
+
+    fn emit(&mut self, instruction: String) -> String {
+        let reg = self.fresh("%v");
+        self.out.push_str(&format!("  {reg} = {instruction}\n"));
+        reg
+    }
+
+    fn label(&mut self, name: &str) {
+        self.current = name.to_owned();
+        self.out.push_str(&format!("{name}:\n"));
+    }
+
+    fn jump(&mut self, target: &str) {
+        self.out.push_str(&format!("  br label %{target}\n"));
+    }
+
+    fn branch(&mut self, cond: &str, yes: &str, no: &str) {
+        self.out
+            .push_str(&format!("  br i1 {cond}, label %{yes}, label %{no}\n"));
+    }
+
+    fn bind(&mut self, name: &str, ty: Type, value: &str) {
+        let ir = llvm_ty(&ty);
+        let slot = self.emit(format!("alloca {ir}"));
+        self.out
+            .push_str(&format!("  store {ir} {value}, ptr {slot}\n"));
+        if ty.is_sequence() {
+            self.owned.push((slot.clone(), ty.clone()));
+        }
+        self.slots.insert(name.into(), slot);
+        self.var_types.insert(name.into(), ty);
+    }
+
+    fn slot(&self, name: &str) -> String {
+        self.slots
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| format!("%_{name}"))
+    }
+
+    // True means every path in this block already has a terminator.
+    fn block(&mut self, block: &Block) -> bool {
+        let types = self.var_types.clone();
+        let slots = self.slots.clone();
+        let depth = self.owned.len();
+        let terminated = block.stmts.iter().any(|stmt| self.stmt(stmt));
+        if !terminated {
+            self.cleanup(depth);
+        }
+        self.owned.truncate(depth);
+        self.var_types = types;
+        self.slots = slots;
+        terminated
+    }
+
+    // Each entry contains the typed key path followed by its scalar value.
+    // The high capacity bit distinguishes owned storage from a caller's buffer.
+    fn reserve(&mut self, map: &str, entries: &str, len: &str, record: &str) {
+        let size = self.emit(format!(
+            "getelementptr {{ptr,i64,i64}}, ptr {map}, i32 0, i32 2"
         ));
-        var_types.insert(param.name.clone(), param.ty.clone());
-        if let Type::Arena(_) = &param.ty {
-            arena_offsets.insert(param.name.clone(), 0);
-        }
+        let tagged = self.emit(format!("load i64, ptr {size}"));
+        let cap = self.emit(format!("and i64 {tagged}, 9223372036854775807"));
+        let room = self.emit(format!("icmp ult i64 {len}, {cap}"));
+        let grow = self.fresh("map.grow");
+        let alloc = self.fresh("map.alloc");
+        let copy = self.fresh("map.copy");
+        let fail = self.fresh("map.failed");
+        let done = self.fresh("map.ready");
+        self.branch(&room, &done, &grow);
+        self.label(&grow);
+        let empty = self.emit(format!("icmp eq i64 {cap}, 0"));
+        let twice = self.emit(format!("shl i64 {cap},1"));
+        let newcap = self.emit(format!("select i1 {empty}, i64 4, i64 {twice}"));
+        let stride = self.emit(format!(
+            "ptrtoint ptr getelementptr ({record}, ptr null, i64 1) to i64"
+        ));
+        let max = self.emit(format!("udiv i64 9223372036854775807, {stride}"));
+        let safe = self.emit(format!("icmp ule i64 {newcap}, {max}"));
+        self.branch(&safe, &alloc, &fail);
+        self.label(&fail);
+        self.out
+            .push_str("  call void @llvm.trap()\n  unreachable\n");
+        self.label(&alloc);
+        let bytes = self.emit(format!("mul i64 {newcap}, {stride}"));
+        let mem = self.emit(format!("call ptr @malloc(i64 {bytes})"));
+        let valid = self.emit(format!("icmp ne ptr {mem}, null"));
+        self.branch(&valid, &copy, &fail);
+        self.label(&copy);
+        let oldbytes = self.emit(format!("mul i64 {len}, {stride}"));
+        let owned = self.emit(format!("icmp slt i64 {tagged}, 0"));
+        let old = self.emit(format!("select i1 {owned}, ptr {entries}, ptr null"));
+        let tag = self.emit(format!("or i64 {newcap}, -9223372036854775808"));
+        self.out.push_str(&format!("  call void @llvm.memcpy.p0.p0.i64(ptr {mem}, ptr {entries}, i64 {oldbytes}, i1 false)\n  call void @free(ptr {old})\n  store ptr {mem}, ptr {map}\n  store i64 {tag}, ptr {size}\n"));
+        self.jump(&done);
+        self.label(&done);
     }
 
-    for stmt in &f.body.stmts {
-        gen_llvm_stmt(
-            stmt,
-            &ret_ty,
-            &mut vreg_counter,
-            &mut label_counter,
-            &mut out,
-            &mut var_types,
-            &mut arena_offsets,
-            struct_sizes,
-        );
-    }
-
-    if f.return_type.is_none() {
-        out.push_str("  ret void\n");
-    }
-
-    out.push_str("}\n\n");
-    out
-}
-
-fn gen_llvm_stmt(
-    stmt: &Stmt,
-    ret_ty: &str,
-    vreg: &mut usize,
-    labels: &mut usize,
-    out: &mut String,
-    var_types: &mut HashMap<String, Type>,
-    arena_offsets: &mut HashMap<String, usize>,
-    struct_sizes: &HashMap<String, usize>,
-) {
-    match stmt {
-        Stmt::Let {
-            name, ty, value, ..
-        } => {
-            let inferred_ty_val = ty
-                .clone()
-                .or_else(|| infer_expr_type_llvm(value, var_types))
-                .unwrap_or(Type::Unit);
-            var_types.insert(name.clone(), inferred_ty_val.clone());
-            if let Type::Arena(_) = &inferred_ty_val {
-                arena_offsets.insert(name.clone(), 0);
-            }
-
-            let inferred_ty = gen_llvm_type(&Some(inferred_ty_val));
-            let (val_str, next_vreg) =
-                gen_llvm_expr(value, *vreg, out, var_types, arena_offsets, struct_sizes);
-            *vreg = next_vreg;
-            out.push_str(&format!("  %_{} = alloca {}\n", name, inferred_ty));
-            out.push_str(&format!(
-                "  store {} {}, ptr %_{}\n",
-                inferred_ty, val_str, name
+    fn map_access(
+        &mut self,
+        name: &str,
+        indices: Vec<&Expr>,
+        write: Option<(&AssignOp, &Expr)>,
+    ) -> String {
+        let ty = self.var_types[name].clone();
+        let (keys, leaf) = ty.map_parts();
+        let value = write.map(|(op, e)| (op, self.expr(e, leaf)));
+        let ir = llvm_ty(leaf);
+        let args: Vec<_> = keys
+            .iter()
+            .zip(indices)
+            .map(|(k, e)| (llvm_ty(k), self.expr(e, k)))
+            .collect();
+        let fields = keys
+            .iter()
+            .map(|t| llvm_ty(t))
+            .chain([ir.clone()])
+            .collect::<Vec<_>>()
+            .join(",");
+        let record = format!("{{{fields}}}");
+        let map = self.emit(format!("load ptr, ptr {}", self.slot(name)));
+        let entries = self.emit(format!("load ptr, ptr {map}"));
+        let size = self.emit(format!(
+            "getelementptr {{ptr,i64,i64}}, ptr {map}, i32 0, i32 1"
+        ));
+        let len = self.emit(format!("load i64, ptr {size}"));
+        let entry = self.current.clone();
+        let head = self.fresh("map.search");
+        let probe = self.fresh("map.probe");
+        let hit = self.fresh("map.hit");
+        let miss = self.fresh("map.miss");
+        let done = self.fresh("map.done");
+        let next = self.fresh("%map.next");
+        self.jump(&head);
+        self.label(&head);
+        let i = self.emit(format!("phi i64 [0, %{entry}], [{next}, %{probe}]"));
+        let more = self.emit(format!("icmp ult i64 {i}, {len}"));
+        self.branch(&more, &probe, &miss);
+        self.label(&probe);
+        let mut matched = "true".to_string();
+        for (j, (k, arg)) in args.iter().enumerate() {
+            let slot = self.emit(format!(
+                "getelementptr {record}, ptr {entries}, i64 {i}, i32 {j}"
             ));
-        }
-        Stmt::Assign { target, op, value } => {
-            let target_name = match target {
-                LValue::Ident(n) => n.clone(),
-                LValue::FieldAccess { object, field } => format!("{}_{}", object, field),
-                _ => "unknown".to_string(),
-            };
-
-            let (val_str, next_vreg) =
-                gen_llvm_expr(value, *vreg, out, var_types, arena_offsets, struct_sizes);
-            *vreg = next_vreg;
-
-            match op {
-                AssignOp::Assign => {
-                    out.push_str(&format!("  store i64 {}, ptr %_{}\n", val_str, target_name));
-                }
-                AssignOp::SubAssign => {
-                    out.push_str(&format!("  %{} = load i64, ptr %_{}\n", *vreg, target_name));
-                    let load_reg = *vreg;
-                    *vreg += 1;
-                    out.push_str(&format!(
-                        "  %{} = sub i64 %{}, {}\n",
-                        *vreg, load_reg, val_str
-                    ));
-                    let sub_reg = *vreg;
-                    *vreg += 1;
-                    out.push_str(&format!(
-                        "  store i64 %{}, ptr %_{}\n",
-                        sub_reg, target_name
-                    ));
-                }
-                AssignOp::AddAssign => {
-                    out.push_str(&format!("  %{} = load i64, ptr %_{}\n", *vreg, target_name));
-                    let load_reg = *vreg;
-                    *vreg += 1;
-                    out.push_str(&format!(
-                        "  %{} = add i64 %{}, {}\n",
-                        *vreg, load_reg, val_str
-                    ));
-                    let add_reg = *vreg;
-                    *vreg += 1;
-                    out.push_str(&format!(
-                        "  store i64 %{}, ptr %_{}\n",
-                        add_reg, target_name
-                    ));
-                }
-                AssignOp::MulAssign => {
-                    out.push_str(&format!("  %{} = load i64, ptr %_{}\n", *vreg, target_name));
-                    let load_reg = *vreg;
-                    *vreg += 1;
-                    out.push_str(&format!(
-                        "  %{} = mul i64 %{}, {}\n",
-                        *vreg, load_reg, val_str
-                    ));
-                    let mul_reg = *vreg;
-                    *vreg += 1;
-                    out.push_str(&format!(
-                        "  store i64 %{}, ptr %_{}\n",
-                        mul_reg, target_name
-                    ));
-                }
-                AssignOp::DivAssign => {
-                    out.push_str(&format!("  %{} = load i64, ptr %_{}\n", *vreg, target_name));
-                    let load_reg = *vreg;
-                    *vreg += 1;
-                    out.push_str(&format!(
-                        "  %{} = udiv i64 %{}, {}\n",
-                        *vreg, load_reg, val_str
-                    ));
-                    let div_reg = *vreg;
-                    *vreg += 1;
-                    out.push_str(&format!(
-                        "  store i64 %{}, ptr %_{}\n",
-                        div_reg, target_name
-                    ));
-                }
-                AssignOp::BitAndAssign => {
-                    out.push_str(&format!("  %{} = load i64, ptr %_{}\n", *vreg, target_name));
-                    let load_reg = *vreg;
-                    *vreg += 1;
-                    out.push_str(&format!(
-                        "  %{} = and i64 %{}, {}\n",
-                        *vreg, load_reg, val_str
-                    ));
-                    let op_reg = *vreg;
-                    *vreg += 1;
-                    out.push_str(&format!("  store i64 %{}, ptr %_{}\n", op_reg, target_name));
-                }
-                AssignOp::BitOrAssign => {
-                    out.push_str(&format!("  %{} = load i64, ptr %_{}\n", *vreg, target_name));
-                    let load_reg = *vreg;
-                    *vreg += 1;
-                    out.push_str(&format!(
-                        "  %{} = or i64 %{}, {}\n",
-                        *vreg, load_reg, val_str
-                    ));
-                    let op_reg = *vreg;
-                    *vreg += 1;
-                    out.push_str(&format!("  store i64 %{}, ptr %_{}\n", op_reg, target_name));
-                }
-                AssignOp::BitXorAssign => {
-                    out.push_str(&format!("  %{} = load i64, ptr %_{}\n", *vreg, target_name));
-                    let load_reg = *vreg;
-                    *vreg += 1;
-                    out.push_str(&format!(
-                        "  %{} = xor i64 %{}, {}\n",
-                        *vreg, load_reg, val_str
-                    ));
-                    let op_reg = *vreg;
-                    *vreg += 1;
-                    out.push_str(&format!("  store i64 %{}, ptr %_{}\n", op_reg, target_name));
-                }
-                AssignOp::ShlAssign => {
-                    out.push_str(&format!("  %{} = load i64, ptr %_{}\n", *vreg, target_name));
-                    let load_reg = *vreg;
-                    *vreg += 1;
-                    out.push_str(&format!(
-                        "  %{} = shl i64 %{}, {}\n",
-                        *vreg, load_reg, val_str
-                    ));
-                    let op_reg = *vreg;
-                    *vreg += 1;
-                    out.push_str(&format!("  store i64 %{}, ptr %_{}\n", op_reg, target_name));
-                }
-                AssignOp::ShrAssign => {
-                    out.push_str(&format!("  %{} = load i64, ptr %_{}\n", *vreg, target_name));
-                    let load_reg = *vreg;
-                    *vreg += 1;
-                    out.push_str(&format!(
-                        "  %{} = lshr i64 %{}, {}\n",
-                        *vreg, load_reg, val_str
-                    ));
-                    let op_reg = *vreg;
-                    *vreg += 1;
-                    out.push_str(&format!("  store i64 %{}, ptr %_{}\n", op_reg, target_name));
-                }
-            }
-        }
-        Stmt::Return(Some(expr)) => {
-            let (val_str, next_vreg) =
-                gen_llvm_expr(expr, *vreg, out, var_types, arena_offsets, struct_sizes);
-            *vreg = next_vreg;
-            out.push_str(&format!("  ret {} {}\n", ret_ty, val_str));
-        }
-        Stmt::Return(None) => {
-            out.push_str("  ret void\n");
-        }
-        Stmt::If {
-            condition,
-            then_block,
-            else_block,
-        } => {
-            let then_label = format!("then_{}", *labels);
-            let else_label = format!("else_{}", *labels);
-            let merge_label = format!("merge_{}", *labels);
-            *labels += 1;
-
-            let (cond_str, next_vreg) = gen_llvm_cond(
-                condition,
-                *vreg,
-                out,
-                var_types,
-                arena_offsets,
-                struct_sizes,
-            );
-            *vreg = next_vreg;
-
-            if else_block.is_some() {
-                out.push_str(&format!(
-                    "  br i1 {}, label %{}, label %{}\n",
-                    cond_str, then_label, else_label
-                ));
+            let old = self.emit(format!("load {k}, ptr {slot}"));
+            let eq = if keys[j].is_sequence() {
+                self.equal_sequences(&old, arg)
             } else {
-                out.push_str(&format!(
-                    "  br i1 {}, label %{}, label %{}\n",
-                    cond_str, then_label, merge_label
-                ));
-            }
-
-            out.push_str(&format!("{}:\n", then_label));
-            for s in &then_block.stmts {
-                gen_llvm_stmt(
-                    s,
-                    ret_ty,
-                    vreg,
-                    labels,
-                    out,
-                    var_types,
-                    arena_offsets,
-                    struct_sizes,
-                );
-            }
-            out.push_str(&format!("  br label %{}\n", merge_label));
-
-            if let Some(eb) = else_block {
-                out.push_str(&format!("{}:\n", else_label));
-                for s in &eb.stmts {
-                    gen_llvm_stmt(
-                        s,
-                        ret_ty,
-                        vreg,
-                        labels,
-                        out,
-                        var_types,
-                        arena_offsets,
-                        struct_sizes,
-                    );
+                self.emit(format!("icmp eq {k} {old}, {arg}"))
+            };
+            matched = self.emit(format!("and i1 {matched}, {eq}"));
+        }
+        self.out.push_str(&format!("  {next} = add i64 {i}, 1\n"));
+        self.branch(&matched, &hit, &head);
+        self.label(&hit);
+        let field = self.emit(format!(
+            "getelementptr {record}, ptr {entries}, i64 {i}, i32 {}",
+            keys.len()
+        ));
+        let old = self.emit(format!("load {ir}, ptr {field}"));
+        // On a miss the new record takes ownership of all key temporaries.
+        if value.is_some() {
+            for (key, (_, arg)) in keys.iter().zip(&args) {
+                if key.is_sequence() {
+                    self.drop_sequence(arg);
                 }
-                out.push_str(&format!("  br label %{}\n", merge_label));
             }
-
-            out.push_str(&format!("{}:\n", merge_label));
         }
-        Stmt::While {
-            condition, body, ..
-        } => {
-            let header_label = format!("loop_header_{}", *labels);
-            let body_label = format!("loop_body_{}", *labels);
-            let exit_label = format!("loop_exit_{}", *labels);
-            *labels += 1;
-
-            out.push_str(&format!("  br label %{}\n", header_label));
-            out.push_str(&format!("{}:\n", header_label));
-
-            let (cond_str, next_vreg) = gen_llvm_cond(
-                condition,
-                *vreg,
-                out,
-                var_types,
-                arena_offsets,
-                struct_sizes,
-            );
-            *vreg = next_vreg;
-            out.push_str(&format!(
-                "  br i1 {}, label %{}, label %{}\n",
-                cond_str, body_label, exit_label
-            ));
-
-            out.push_str(&format!("{}:\n", body_label));
-            for s in &body.stmts {
-                gen_llvm_stmt(
-                    s,
-                    ret_ty,
-                    vreg,
-                    labels,
-                    out,
-                    var_types,
-                    arena_offsets,
-                    struct_sizes,
-                );
+        self.jump(&done);
+        self.label(&miss);
+        if value.is_some() {
+            self.reserve(&map, &entries, &len, &record);
+            let fresh = self.emit(format!("load ptr, ptr {map}"));
+            for (j, (k, arg)) in args.iter().enumerate() {
+                let slot = self.emit(format!(
+                    "getelementptr {record}, ptr {fresh}, i64 {i}, i32 {j}"
+                ));
+                self.out
+                    .push_str(&format!("  store {k} {arg}, ptr {slot}\n"));
             }
-            out.push_str(&format!("  br label %{}\n", header_label));
-
-            out.push_str(&format!("{}:\n", exit_label));
+            let newlen = self.emit(format!("add i64 {len},1"));
+            self.out
+                .push_str(&format!("  store i64 {newlen}, ptr {size}\n"));
         }
-        Stmt::Assert { condition, .. } => {
-            let ok_label = format!("assert_ok_{}", *labels);
-            let fail_label = format!("assert_fail_{}", *labels);
-            *labels += 1;
+        let absent = self.current.clone();
+        self.jump(&done);
+        self.label(&done);
+        let zero = if leaf.is_sequence() {
+            "zeroinitializer"
+        } else {
+            "0"
+        };
+        let current = self.emit(format!("phi {ir} [{zero}, %{absent}], [{old}, %{hit}]"));
+        if let Some((op, rhs)) = value {
+            let result = if let Some(bin) = op.binary() {
+                self.element_binary(&bin, leaf, &current, &rhs)
+            } else {
+                rhs
+            };
+            let fresh = self.emit(format!("load ptr, ptr {map}"));
+            let slot = self.emit(format!(
+                "getelementptr {record}, ptr {fresh}, i64 {i}, i32 {}",
+                keys.len()
+            ));
+            if leaf.is_sequence() {
+                self.drop_sequence(&current);
+            }
+            self.out
+                .push_str(&format!("  store {ir} {result}, ptr {slot}\n"));
+            result
+        } else {
+            for (key, (_, arg)) in keys.iter().zip(&args) {
+                if key.is_sequence() {
+                    self.drop_sequence(arg);
+                }
+            }
+            if leaf.is_sequence() {
+                self.copy_sequence(&current)
+            } else {
+                current
+            }
+        }
+    }
 
-            let (cond_str, next_vreg) = gen_llvm_cond(
+    // Clang does not provide a portable 256-bit unsigned division libcall.
+    fn div_rem(&mut self, x: &str, y: &str, remainder: bool) -> String {
+        let start = self.current.clone();
+        let head = self.fresh("div.loop");
+        let done = self.fresh("div.done");
+        let trap = self.fresh("div.zero");
+        let valid = self.emit(format!("icmp ne i256 {y},0"));
+        self.branch(&valid, &head, &trap);
+        self.label(&trap);
+        self.out
+            .push_str("  call void @llvm.trap()\n  unreachable\n");
+        self.label(&head);
+        let a = self.fresh("%div.a");
+        let q = self.fresh("%div.q");
+        let r = self.fresh("%div.r");
+        let n = self.fresh("%div.n");
+        let bits = self.emit(format!("phi i256 [{x}, %{start}], [{a}, %{head}]"));
+        let quotient = self.emit(format!("phi i256 [0, %{start}], [{q}, %{head}]"));
+        let rest = self.emit(format!("phi i256 [0, %{start}], [{r}, %{head}]"));
+        let count = self.emit(format!("phi i32 [256, %{start}], [{n}, %{head}]"));
+        let high = self.emit(format!("lshr i256 {bits},255"));
+        let twice = self.emit(format!("shl i256 {rest},1"));
+        let trial = self.emit(format!("or i256 {twice},{high}"));
+        let ge = self.emit(format!("icmp uge i256 {trial},{y}"));
+        let diff = self.emit(format!("sub i256 {trial},{y}"));
+        let q2 = self.emit(format!("shl i256 {quotient},1"));
+        let inc = self.emit(format!("zext i1 {ge} to i256"));
+        self.out.push_str(&format!("  {r} = select i1 {ge}, i256 {diff}, i256 {trial}\n  {q} = or i256 {q2}, {inc}\n  {a} = shl i256 {bits}, 1\n  {n} = sub i32 {count}, 1\n"));
+        let more = self.emit(format!("icmp ne i32 {n},0"));
+        self.branch(&more, &head, &done);
+        self.label(&done);
+        if remainder { r } else { q }
+    }
+
+    fn widen(&mut self, v: String, from: &Type, to: &Type) -> String {
+        let (Some(a), Some(b)) = (from.word_bits(), to.word_bits()) else {
+            return v;
+        };
+        if a == b {
+            return v;
+        }
+        let op = if a > b {
+            "trunc"
+        } else if is_signed_llvm(from) {
+            "sext"
+        } else {
+            "zext"
+        };
+        self.emit(format!("{op} i{a} {v} to i{b}"))
+    }
+
+    fn stmt(&mut self, stmt: &Stmt) -> bool {
+        match stmt {
+            Stmt::Let {
+                name, ty, value, ..
+            } => {
+                let ty = ty
+                    .clone()
+                    .or_else(|| infer_expr_type_llvm(value, &self.var_types, self.env))
+                    .unwrap_or(Type::U64);
+                let val = if matches!(ty, Type::Map(_, _)) && value.empty_map() {
+                    let ptr = self.emit("alloca {ptr,i64,i64}".into());
+                    self.out.push_str(&format!(
+                        "  store {{ptr,i64,i64}} zeroinitializer, ptr {ptr}\n"
+                    ));
+                    self.sequences.register(&ty);
+                    self.owned.push((ptr.clone(), ty.clone()));
+                    ptr
+                } else {
+                    self.expr(value, &ty)
+                };
+                self.bind(name, ty, &val);
+            }
+            Stmt::Assign {
+                target: LValue::Index { object, indices },
+                op,
+                value,
+            } => {
+                self.map_access(object, indices.iter().collect(), Some((op, value)));
+            }
+            Stmt::Assign { target, op, value } => {
+                let name = match target {
+                    LValue::Ident(n) => n.clone(),
+                    LValue::FieldAccess { object, field } => format!("{object}_{field}"),
+                    LValue::Index { .. } => unreachable!("map write emitted separately"),
+                };
+                let ty = self.var_types.get(&name).cloned().unwrap_or(Type::U64);
+                let ir = llvm_ty(&ty);
+                let slot = self.slot(&name);
+                let rhs = self.expr(value, &ty);
+                if ty.is_sequence() {
+                    let old = self.emit(format!("load %anvil.seq, ptr {slot}"));
+                    self.drop_sequence(&old);
+                }
+                let bin = op.binary();
+                let result = if let Some(bin) = bin {
+                    let lhs = self.emit(format!("load {ir}, ptr {slot}"));
+                    self.binary(&bin, &ty, &lhs, &rhs)
+                } else {
+                    rhs
+                };
+                self.out
+                    .push_str(&format!("  store {ir} {result}, ptr {slot}\n"));
+            }
+            Stmt::Return(value) => {
+                if let Some(e) = value {
+                    let ty = self.ret.clone();
+                    let val = self.expr(e, &ty);
+                    self.cleanup(0);
+                    self.out
+                        .push_str(&format!("  ret {} {val}\n", llvm_ty(&ty)));
+                } else {
+                    self.cleanup(0);
+                    self.out.push_str("  ret void\n");
+                }
+                return true;
+            }
+            Stmt::If {
                 condition,
-                *vreg,
-                out,
-                var_types,
-                arena_offsets,
-                struct_sizes,
-            );
-            *vreg = next_vreg;
-            out.push_str(&format!(
-                "  br i1 {}, label %{}, label %{}\n",
-                cond_str, ok_label, fail_label
-            ));
-            out.push_str(&format!("{}:\n", fail_label));
-            out.push_str("  call void @llvm.trap()\n");
-            out.push_str("  unreachable\n");
-            out.push_str(&format!("{}:\n", ok_label));
+                then_block,
+                else_block,
+            } => {
+                if let Expr::BoolLit(always) = condition {
+                    return if *always {
+                        self.block(then_block)
+                    } else {
+                        else_block.as_ref().is_some_and(|block| self.block(block))
+                    };
+                }
+                let yes = self.fresh("then");
+                let no = self.fresh("else");
+                let end = self.fresh("merge");
+                let cond = self.expr(condition, &Type::Bool);
+                self.branch(&cond, &yes, if else_block.is_some() { &no } else { &end });
+                self.label(&yes);
+                let yes_done = self.block(then_block);
+                if !yes_done {
+                    self.jump(&end);
+                }
+                if let Some(block) = else_block {
+                    self.label(&no);
+                    let no_done = self.block(block);
+                    if !no_done {
+                        self.jump(&end);
+                    }
+                    if yes_done && no_done {
+                        return true;
+                    }
+                }
+                self.label(&end);
+            }
+            Stmt::While {
+                condition, body, ..
+            } => {
+                let head = self.fresh("loop.header");
+                let run = self.fresh("loop.body");
+                let end = self.fresh("loop.exit");
+                self.jump(&head);
+                self.label(&head);
+                let cond = self.expr(condition, &Type::Bool);
+                self.branch(&cond, &run, &end);
+                self.label(&run);
+                if !self.block(body) {
+                    self.jump(&head);
+                }
+                self.label(&end);
+            }
+            Stmt::Assert { condition, .. } => {
+                let ok = self.fresh("assert.ok");
+                let fail = self.fresh("assert.fail");
+                let cond = self.expr(condition, &Type::Bool);
+                self.branch(&cond, &ok, &fail);
+                self.label(&fail);
+                self.out
+                    .push_str("  call void @llvm.trap()\n  unreachable\n");
+                self.label(&ok);
+            }
+            Stmt::Emit { event, .. } => self.out.push_str(&format!(
+                "  ; EMIT event: {event} (compiled to LOG opcode in EVM target)\n"
+            )),
+            Stmt::Ghost { name, .. } => self.out.push_str(&format!(
+                "  ; GHOST: {name} (proof-domain only, stripped from silicon)\n"
+            )),
+            Stmt::Expr(e) => {
+                if let Some(t) = infer_expr_type_llvm(e, &self.var_types, self.env) {
+                    let v = self.expr(e, &t);
+                    if t.is_sequence() {
+                        self.drop_sequence(&v);
+                    }
+                }
+            }
         }
-        Stmt::Emit { event, .. } => {
-            out.push_str(&format!(
-                "  ; EMIT event: {} (compiled to LOG opcode in EVM target)\n",
-                event
+        false
+    }
+
+    // A nested expression may introduce its own blocks. Phi inputs must name
+    // the blocks in which the two operands actually finished evaluating.
+    fn logical(&mut self, left: &Expr, op: &BinOp, right: &Expr, element: bool) -> String {
+        let lhs = self.expr_mode(left, &Type::Bool, element);
+        let from_left = self.current.clone();
+        let rhs_label = self.fresh("logic.rhs");
+        let end = self.fresh("logic.end");
+        let short = if *op == BinOp::And {
+            self.branch(&lhs, &rhs_label, &end);
+            "false"
+        } else {
+            self.branch(&lhs, &end, &rhs_label);
+            "true"
+        };
+        self.label(&rhs_label);
+        let rhs = self.expr_mode(right, &Type::Bool, element);
+        let from_right = self.current.clone();
+        self.jump(&end);
+        self.label(&end);
+        self.emit(format!(
+            "phi i1 [ {short}, %{from_left} ], [ {rhs}, %{from_right} ]"
+        ))
+    }
+
+    fn element_binary(&mut self, op: &BinOp, ty: &Type, lhs: &str, rhs: &str) -> String {
+        if *ty == Type::U256 || !matches!(op, BinOp::Div | BinOp::Mod) {
+            return self.binary(op, ty, lhs, rhs);
+        }
+        let ir = llvm_ty(ty);
+        let valid = self.emit(format!("icmp ne {ir} {rhs},0"));
+        let pass = self.fresh("element.nonzero");
+        let trap = self.fresh("element.zero");
+        self.branch(&valid, &pass, &trap);
+        self.label(&trap);
+        self.out
+            .push_str("  call void @llvm.trap()\n  unreachable\n");
+        self.label(&pass);
+        if !is_signed_llvm(ty) {
+            return self.binary(op, ty, lhs, rhs);
+        }
+        // MIN / -1 would produce poison. Negating MIN instead wraps at its width.
+        let neg = self.emit(format!("icmp eq {ir} {rhs},-1"));
+        let divisor = self.emit(format!("select i1 {neg},{ir} 1,{ir} {rhs}"));
+        let regular = self.binary(op, ty, lhs, &divisor);
+        let alt = if *op == BinOp::Div {
+            self.emit(format!("sub {ir} 0,{lhs}"))
+        } else {
+            "0".into()
+        };
+        self.emit(format!("select i1 {neg},{ir} {alt},{ir} {regular}"))
+    }
+
+    fn binary(&mut self, op: &BinOp, ty: &Type, lhs: &str, rhs: &str) -> String {
+        let signed = is_signed_llvm(ty);
+        if *ty == Type::U256 && matches!(op, BinOp::Div | BinOp::Mod) {
+            return self.div_rem(lhs, rhs, *op == BinOp::Mod);
+        }
+        if matches!(op, BinOp::Shl | BinOp::Shr) && ty.word_bits().is_some() {
+            let bits = ty.word_bits().unwrap();
+            let overshift = self.emit(format!("icmp uge i{bits} {rhs}, {bits}"));
+            let count = self.emit(format!(
+                "select i1 {overshift}, i{bits} {}, i{bits} {rhs}",
+                bits - 1
+            ));
+            let instr = if *op == BinOp::Shl {
+                "shl"
+            } else if signed {
+                "ashr"
+            } else {
+                "lshr"
+            };
+            let shifted = self.emit(format!("{instr} i{bits} {lhs}, {count}"));
+            if signed && *op == BinOp::Shr {
+                return shifted;
+            }
+            return self.emit(format!(
+                "select i1 {overshift}, i{bits} 0, i{bits} {shifted}"
             ));
         }
-        Stmt::Ghost { name, .. } => {
-            out.push_str(&format!(
-                "  ; GHOST: {} (proof-domain only, stripped from silicon)\n",
-                name
-            ));
+        let instruction = match op {
+            BinOp::Add => "add",
+            BinOp::Sub => "sub",
+            BinOp::Mul => "mul",
+            BinOp::Div => {
+                if signed {
+                    "sdiv"
+                } else {
+                    "udiv"
+                }
+            }
+            BinOp::Mod => {
+                if signed {
+                    "srem"
+                } else {
+                    "urem"
+                }
+            }
+            BinOp::BitAnd => "and",
+            BinOp::BitOr => "or",
+            BinOp::BitXor => "xor",
+            BinOp::Shl => "shl",
+            BinOp::Shr => {
+                if signed {
+                    "ashr"
+                } else {
+                    "lshr"
+                }
+            }
+            BinOp::Eq => "icmp eq",
+            BinOp::Neq => "icmp ne",
+            BinOp::Lt => {
+                if signed {
+                    "icmp slt"
+                } else {
+                    "icmp ult"
+                }
+            }
+            BinOp::Gt => {
+                if signed {
+                    "icmp sgt"
+                } else {
+                    "icmp ugt"
+                }
+            }
+            BinOp::Lte => {
+                if signed {
+                    "icmp sle"
+                } else {
+                    "icmp ule"
+                }
+            }
+            BinOp::Gte => {
+                if signed {
+                    "icmp sge"
+                } else {
+                    "icmp uge"
+                }
+            }
+            BinOp::And | BinOp::Or => {
+                unreachable!("logical operators require short circuit evaluation")
+            }
+        };
+        self.emit(format!("{instruction} {} {lhs}, {rhs}", llvm_ty(ty)))
+    }
+
+    // Integer literals take their width from the typed operand, even when
+    // the literal appears first. A comparison's result is always i1.
+    fn operand_type(&self, left: &Expr, right: &Expr) -> Type {
+        let lt = infer_expr_type_llvm(left, &self.var_types, self.env);
+        let rt = infer_expr_type_llvm(right, &self.var_types, self.env);
+        if matches!(left, Expr::ArrayLit(_)) || matches!(right, Expr::ArrayLit(_)) {
+            return crate::core::typechecker::array_comparison_type(left, right, lt, rt)
+                .expect("checked comparison");
         }
-        Stmt::Expr(_) => {
-            out.push_str("  ; expression statement\n");
+        if lt == Some(Type::U256) || rt == Some(Type::U256) {
+            return Type::U256;
+        }
+        match (lt, rt) {
+            (Some(_), Some(r)) if is_number(left) && !is_number(right) => r,
+            (Some(l), Some(_)) if is_number(right) && !is_number(left) => l,
+            (Some(l), Some(r)) => promote_types_llvm(&l, &r),
+            (Some(t), None) | (None, Some(t)) => t,
+            _ => Type::U64,
+        }
+    }
+
+    fn expr(&mut self, expr: &Expr, expected: &Type) -> String {
+        self.expr_mode(expr, expected, false)
+    }
+
+    fn expr_mode(&mut self, expr: &Expr, expected: &Type, element: bool) -> String {
+        match expr {
+            Expr::ArrayLit(xs) if !expr.is_sequence_literal() => self.build_array(xs, expected),
+            Expr::StringLit(_) | Expr::ArrayLit(_) => self.literal_sequence(expr, expected),
+            Expr::IntLit(n) => n.to_string(),
+            Expr::BigIntLit(n) => n.clone(),
+            Expr::AddressLit(a) => crate::core::parser::hex_to_decimal(a).expect("parsed address"),
+            Expr::Index { .. } => {
+                let (name, keys) = expr.map_path().unwrap();
+                let ty = self.var_types[name].map_parts().1.clone();
+                let val = self.map_access(name, keys, None);
+                self.widen(val, &ty, expected)
+            }
+            Expr::BoolLit(b) => b.to_string(),
+            Expr::Ident(name) => {
+                // Identifier values must be loaded from their alloca pointer
+                let ty = self.var_types.get(name).unwrap_or(expected).clone();
+                let slot = self.slot(name);
+                let ir = llvm_ty(&ty);
+                let value = self.emit(format!("load {ir}, ptr {slot}"));
+                if ty.is_sequence() {
+                    return self.copy_sequence(&value);
+                }
+                // An inferred integer local may be narrower than the other operand.
+                let from = type_rank_llvm(&ty);
+                let to = type_rank_llvm(expected);
+                if from == 0 || to == 0 || from == to {
+                    return value;
+                }
+                let cast = if from > to {
+                    "trunc"
+                } else if is_signed_llvm(&ty) {
+                    "sext"
+                } else {
+                    "zext"
+                };
+                self.emit(format!("{cast} {ir} {value} to {}", llvm_ty(expected)))
+            }
+            Expr::BinOp { left, op, right } => {
+                if matches!(op, BinOp::And | BinOp::Or) {
+                    return self.logical(left, op, right, element);
+                }
+                let (ty, rhs_ty) = if element {
+                    let types = crate::core::typechecker::array_operation(left, op, right, &|x| {
+                        infer_expr_type_llvm(x, &self.var_types, self.env)
+                    })
+                    .expect("checked array operation");
+                    (types.left, types.right)
+                } else {
+                    let ty = if matches!(
+                        op,
+                        BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Gt | BinOp::Lte | BinOp::Gte
+                    ) {
+                        self.operand_type(left, right)
+                    } else {
+                        expected.clone()
+                    };
+                    (ty.clone(), ty)
+                };
+                let lhs = self.expr_mode(left, &ty, element);
+                let mut rhs = self.expr_mode(right, &rhs_ty, element);
+                if matches!(op, BinOp::Shl | BinOp::Shr) && rhs_ty != ty {
+                    // Saturate while all bits of the original count are still available.
+                    let width = ty.word_bits().unwrap();
+                    if rhs_ty.word_bits().unwrap() > width {
+                        let ir = llvm_ty(&rhs_ty);
+                        let large = self.emit(format!("icmp uge {ir} {rhs},{width}"));
+                        rhs = self.emit(format!("select i1 {large},{ir} {width},{ir} {rhs}"));
+                    }
+                    rhs = self.widen(rhs, &rhs_ty, &ty);
+                }
+                if ty.is_sequence() {
+                    let eq = self.equal_sequences(&lhs, &rhs);
+                    self.drop_sequence(&lhs);
+                    self.drop_sequence(&rhs);
+                    if *op == BinOp::Neq {
+                        self.emit(format!("xor i1 {eq},true"))
+                    } else {
+                        eq
+                    }
+                } else if element {
+                    self.element_binary(op, &ty, &lhs, &rhs)
+                } else {
+                    self.binary(op, &ty, &lhs, &rhs)
+                }
+            }
+            Expr::UnaryOp { op, operand } => {
+                let value = self.expr_mode(operand, expected, element);
+                match op {
+                    UnaryOp::Neg => self.emit(format!("sub {} 0, {value}", llvm_ty(expected))),
+                    UnaryOp::Not => self.emit(format!("xor i1 {value}, true")),
+                }
+            }
+            Expr::FnCall { name, args } => {
+                // Both the literal argument widths and the return type belong to
+                // the declared signature, independent of the enclosing expression.
+                let f = &self.env.functions[name];
+                let ret = llvm_ty(&f.return_type.clone().unwrap_or(Type::Unit));
+                let mut values = Vec::new();
+                let mut temps = Vec::new();
+                for (arg, param) in args.iter().zip(&f.params) {
+                    let value = self.expr(arg, &param.ty);
+                    if param.ty.is_sequence() {
+                        temps.push(value.clone());
+                    }
+                    values.push(format!("{} {value}", llvm_ty(&param.ty)));
+                }
+                let ty = f.return_type.clone().unwrap_or(Type::Unit);
+                let result = self.emit(format!("call {ret} @{name}({})", values.join(", ")));
+                for tmp in temps {
+                    self.drop_sequence(&tmp);
+                }
+                self.widen(result, &ty, expected)
+            }
+            Expr::FieldAccess { object, field } => {
+                // Simplified getelementptr simulation
+                let obj = match &**object {
+                    Expr::Ident(n) => n.as_str(),
+                    _ => "unknown",
+                };
+                self.out
+                    .push_str(&format!("  ; getelementptr simulation for {obj}.{field}\n"));
+                self.emit(format!("load {}, ptr %_{obj}_{field}", llvm_ty(expected)))
+            }
+            Expr::Alloc { arena, value } => {
+                let name = match &**arena {
+                    Expr::Ident(n) => n.as_str(),
+                    _ => "unknown",
+                };
+                let offset = *self.arena_offsets.get(name).unwrap_or(&0);
+                let ty =
+                    infer_expr_type_llvm(value, &self.var_types, self.env).unwrap_or(Type::U64);
+                let size = llvm_type_size(&ty, self.struct_sizes);
+                let aligned_size = (size + 7) & !7;
+                self.arena_offsets
+                    .insert(name.into(), offset + aligned_size);
+                let val = self.expr(value, &ty);
+                let slot = self.slot(name);
+                let ptr = self.emit(format!("getelementptr i8, ptr {slot}, i32 {offset}"));
+                self.out
+                    .push_str(&format!("  store {} {val}, ptr {ptr}\n", llvm_ty(&ty)));
+                ptr
+            }
+            _ => "0".to_owned(), // Remaining edge cases
         }
     }
 }
 
-fn gen_llvm_type(ty: &Option<Type>) -> String {
+fn is_number(expr: &Expr) -> bool {
+    match expr {
+        Expr::IntLit(_) | Expr::BigIntLit(_) | Expr::HexLit(_) => true,
+        Expr::UnaryOp {
+            op: UnaryOp::Neg,
+            operand,
+        } => is_number(operand),
+        _ => false,
+    }
+}
+
+fn llvm_ty(ty: &Type) -> String {
     match ty {
-        Some(Type::U64) | Some(Type::I64) => "i64".into(),
-        Some(Type::U128) | Some(Type::I128) => "i128".into(),
-        Some(Type::U256) => "i256".into(),
-        Some(Type::U32) | Some(Type::I32) => "i32".into(),
-        Some(Type::U16) | Some(Type::I16) => "i16".into(),
-        Some(Type::U8) | Some(Type::I8) => "i8".into(),
-        Some(Type::Bool) => "i1".into(),
-        Some(Type::Wallet) | Some(Type::TxHash) => "i256".into(),
-        Some(Type::Signature) => "ptr".into(),
-        Some(Type::Gas) => "i64".into(),
-        Some(Type::Arena(size)) => format!("[{} x i8]", size),
-        Some(Type::Named(name)) => {
+        Type::U64 | Type::I64 => "i64".into(),
+        Type::U128 | Type::I128 => "i128".into(),
+        Type::U256 => "i256".into(),
+        Type::U32 | Type::I32 => "i32".into(),
+        Type::U16 | Type::I16 => "i16".into(),
+        Type::U8 | Type::I8 => "i8".into(),
+        Type::Bool => "i1".into(),
+        Type::Unit => "void".into(),
+        Type::Wallet | Type::TxHash => "i256".into(),
+        Type::Signature => "ptr".into(),
+        Type::Gas => "i64".into(),
+        Type::Arena(size) => format!("[{} x i8]", size),
+        Type::Named(name) => {
             if name.starts_with('*') {
                 "ptr".into()
             } else {
                 format!("%{}", name)
             }
         }
-        Some(Type::Array(_)) => "ptr".into(),
-        Some(Type::Map(_, _)) => "ptr".into(),
-        Some(Type::Address) | Some(Type::String) => "ptr".into(),
+        Type::Array(_) | Type::String => "%anvil.seq".into(),
+        Type::Map(_, _) => "ptr".into(),
+        Type::Address => "i160".into(),
+
         _ => "i64".into(),
-    }
-}
-
-fn gen_llvm_cond(
-    expr: &Expr,
-    mut vreg: usize,
-    out: &mut String,
-    var_types: &mut HashMap<String, Type>,
-    arena_offsets: &mut HashMap<String, usize>,
-    struct_sizes: &HashMap<String, usize>,
-) -> (String, usize) {
-    match expr {
-        Expr::BinOp { left, op, right } => {
-            let (l_str, next) =
-                gen_llvm_expr(left, vreg, out, var_types, arena_offsets, struct_sizes);
-            vreg = next;
-            let (r_str, next) =
-                gen_llvm_expr(right, vreg, out, var_types, arena_offsets, struct_sizes);
-            vreg = next;
-            let cmp_op = match op {
-                BinOp::Gt => "sgt",
-                BinOp::Lt => "slt",
-                BinOp::Gte => "sge",
-                BinOp::Lte => "sle",
-                BinOp::Eq => "eq",
-                BinOp::Neq => "ne",
-                _ => "ne",
-            };
-            out.push_str(&format!(
-                "  %{} = icmp {} i64 {}, {}\n",
-                vreg, cmp_op, l_str, r_str
-            ));
-            let result = format!("%{}", vreg);
-            vreg += 1;
-            (result, vreg)
-        }
-        Expr::BoolLit(b) => (if *b { "true" } else { "false" }.to_string(), vreg),
-        _ => ("true".to_string(), vreg),
-    }
-}
-
-fn gen_llvm_expr(
-    expr: &Expr,
-    vreg: usize,
-    out: &mut String,
-    var_types: &mut HashMap<String, Type>,
-    arena_offsets: &mut HashMap<String, usize>,
-    struct_sizes: &HashMap<String, usize>,
-) -> (String, usize) {
-    match expr {
-        Expr::IntLit(n) => (n.to_string(), vreg),
-        Expr::BigIntLit(n) => (n.clone(), vreg),
-        Expr::BoolLit(b) => (if *b { "1" } else { "0" }.to_string(), vreg),
-        Expr::Ident(name) => {
-            // Identifier values must be loaded from their alloca pointer
-            let load_reg = vreg;
-            out.push_str(&format!("  %{} = load i64, ptr %_{}\n", load_reg, name));
-            (format!("%{}", load_reg), vreg + 1)
-        }
-        Expr::BinOp { left, op, right } => {
-            let (l_str, next) =
-                gen_llvm_expr(left, vreg, out, var_types, arena_offsets, struct_sizes);
-            let (r_str, next2) =
-                gen_llvm_expr(right, next, out, var_types, arena_offsets, struct_sizes);
-            let llvm_op = match op {
-                BinOp::Add => "add",
-                BinOp::Sub => "sub",
-                BinOp::Mul => "mul",
-                BinOp::Div => "udiv",
-                BinOp::Mod => "urem",
-                BinOp::BitAnd => "and",
-                BinOp::BitOr => "or",
-                BinOp::BitXor => "xor",
-                BinOp::Shl => "shl",
-                BinOp::Shr => "lshr",
-                _ => {
-                    // Comparison/logical ops — use icmp
-                    let cmp_op = match op {
-                        BinOp::Eq => "eq",
-                        BinOp::Neq => "ne",
-                        BinOp::Lt => "slt",
-                        BinOp::Gt => "sgt",
-                        BinOp::Lte => "sle",
-                        BinOp::Gte => "sge",
-                        _ => "ne",
-                    };
-                    out.push_str(&format!(
-                        "  %{} = icmp {} i64 {}, {}\n",
-                        next2, cmp_op, l_str, r_str
-                    ));
-                    let cmp_reg = next2;
-                    let ext_reg = cmp_reg + 1;
-                    out.push_str(&format!("  %{} = zext i1 %{} to i64\n", ext_reg, cmp_reg));
-                    return (format!("%{}", ext_reg), ext_reg + 1);
-                }
-            };
-            out.push_str(&format!(
-                "  %{} = {} i64 {}, {}\n",
-                next2, llvm_op, l_str, r_str
-            ));
-            (format!("%{}", next2), next2 + 1)
-        }
-        Expr::UnaryOp { op, operand } => {
-            let (val_str, next) =
-                gen_llvm_expr(operand, vreg, out, var_types, arena_offsets, struct_sizes);
-            match op {
-                UnaryOp::Neg => {
-                    out.push_str(&format!("  %{} = sub i64 0, {}\n", next, val_str));
-                    (format!("%{}", next), next + 1)
-                }
-                UnaryOp::Not => {
-                    out.push_str(&format!("  %{} = icmp eq i64 {}, 0\n", next, val_str));
-                    let ext = next + 1;
-                    out.push_str(&format!("  %{} = zext i1 %{} to i64\n", ext, next));
-                    (format!("%{}", ext), ext + 1)
-                }
-            }
-        }
-        Expr::FnCall { name, args } => {
-            // Emit call instruction
-            let mut arg_strs = Vec::new();
-            let mut current_vreg = vreg;
-            for arg in args {
-                let (a_str, next) = gen_llvm_expr(
-                    arg,
-                    current_vreg,
-                    out,
-                    var_types,
-                    arena_offsets,
-                    struct_sizes,
-                );
-                arg_strs.push(format!("i64 {}", a_str));
-                current_vreg = next;
-            }
-            out.push_str(&format!(
-                "  %{} = call i64 @{}({})\n",
-                current_vreg,
-                name,
-                arg_strs.join(", ")
-            ));
-            (format!("%{}", current_vreg), current_vreg + 1)
-        }
-        Expr::FieldAccess { object, field } => {
-            // Simplified getelementptr simulation
-            let load_reg = vreg;
-            let obj_name = match &**object {
-                Expr::Ident(n) => n.clone(),
-                _ => "unknown".to_string(),
-            };
-            out.push_str(&format!(
-                "  ; getelementptr simulation for {}.{}\n",
-                obj_name, field
-            ));
-            out.push_str(&format!(
-                "  %{} = load i64, ptr %_{}_{}\n",
-                load_reg, obj_name, field
-            ));
-            (format!("%{}", load_reg), vreg + 1)
-        }
-        Expr::Alloc { arena, value } => {
-            let arena_name = match &**arena {
-                Expr::Ident(name) => name.clone(),
-                _ => "unknown".to_string(),
-            };
-            let current_offset = *arena_offsets.get(&arena_name).unwrap_or(&0);
-
-            let value_ty = infer_expr_type_llvm(value, var_types).unwrap_or(Type::U64);
-            let size = llvm_type_size(&value_ty, struct_sizes);
-            let aligned_size = (size + 7) & !7;
-            arena_offsets.insert(arena_name.clone(), current_offset + aligned_size);
-
-            let (val_str, next_vreg) =
-                gen_llvm_expr(value, vreg, out, var_types, arena_offsets, struct_sizes);
-            let gep_reg = next_vreg;
-
-            let ty_str = gen_llvm_type(&Some(value_ty));
-
-            out.push_str(&format!(
-                "  %{} = getelementptr i8, ptr %_{}, i32 {}\n",
-                gep_reg, arena_name, current_offset
-            ));
-            out.push_str(&format!(
-                "  store {} {}, ptr %{}\n",
-                ty_str, val_str, gep_reg
-            ));
-            (format!("%{}", gep_reg), gep_reg + 1)
-        }
-        _ => ("0".to_string(), vreg), // Remaining edge cases
     }
 }
 
@@ -729,7 +1055,11 @@ fn llvm_type_size(ty: &Type, struct_sizes: &HashMap<String, usize>) -> usize {
     }
 }
 
-fn infer_expr_type_llvm(expr: &Expr, var_types: &HashMap<String, Type>) -> Option<Type> {
+pub(super) fn infer_expr_type_llvm(
+    expr: &Expr,
+    var_types: &HashMap<String, Type>,
+    env: &TypeEnv,
+) -> Option<Type> {
     match expr {
         Expr::IntLit(n) => {
             if *n >= 0 && *n <= 255 {
@@ -750,9 +1080,17 @@ fn infer_expr_type_llvm(expr: &Expr, var_types: &HashMap<String, Type>) -> Optio
         }
         Expr::BigIntLit(_) | Expr::HexLit(_) => Some(Type::U256),
         Expr::BoolLit(_) => Some(Type::Bool),
+        Expr::ArrayLit(xs) => {
+            crate::core::typechecker::array_type(xs, &|e| infer_expr_type_llvm(e, var_types, env))
+        }
         Expr::StringLit(_) => Some(Type::String),
         Expr::AddressLit(_) => Some(Type::Address),
         Expr::Ident(name) => var_types.get(name.trim()).cloned(),
+        Expr::Index { object, .. } => match infer_expr_type_llvm(object, var_types, env)? {
+            Type::Map(_, v) => Some(*v),
+            _ => None,
+        },
+        Expr::FnCall { name, .. } => env.functions.get(name)?.return_type.clone(),
         Expr::BinOp { left, op, right } => match op {
             BinOp::Eq
             | BinOp::Neq
@@ -763,8 +1101,14 @@ fn infer_expr_type_llvm(expr: &Expr, var_types: &HashMap<String, Type>) -> Optio
             | BinOp::And
             | BinOp::Or => Some(Type::Bool),
             _ => {
-                let lt = infer_expr_type_llvm(left, var_types);
-                let rt = infer_expr_type_llvm(right, var_types);
+                if is_number(left) && !is_number(right) {
+                    return infer_expr_type_llvm(right, var_types, env);
+                }
+                if is_number(right) && !is_number(left) {
+                    return infer_expr_type_llvm(left, var_types, env);
+                }
+                let lt = infer_expr_type_llvm(left, var_types, env);
+                let rt = infer_expr_type_llvm(right, var_types, env);
                 match (lt, rt) {
                     (Some(l), Some(r)) => Some(promote_types_llvm(&l, &r)),
                     (Some(t), None) | (None, Some(t)) => Some(t),
@@ -775,7 +1119,7 @@ fn infer_expr_type_llvm(expr: &Expr, var_types: &HashMap<String, Type>) -> Optio
         Expr::UnaryOp { op, operand } => match op {
             UnaryOp::Not => Some(Type::Bool),
             UnaryOp::Neg => {
-                let inner = infer_expr_type_llvm(operand, var_types)?;
+                let inner = infer_expr_type_llvm(operand, var_types, env)?;
                 if is_signed_llvm(&inner) {
                     Some(inner)
                 } else {
@@ -784,10 +1128,10 @@ fn infer_expr_type_llvm(expr: &Expr, var_types: &HashMap<String, Type>) -> Optio
             }
         },
         Expr::Alloc { arena, value } => {
-            let arena_ty = infer_expr_type_llvm(arena, var_types);
+            let arena_ty = infer_expr_type_llvm(arena, var_types, env);
             match arena_ty {
                 Some(Type::Arena(_)) => {
-                    let val_ty = infer_expr_type_llvm(value, var_types)?;
+                    let val_ty = infer_expr_type_llvm(value, var_types, env)?;
                     Some(Type::Named(format!("*{}", format_type_llvm(&val_ty))))
                 }
                 _ => None,
@@ -808,7 +1152,7 @@ fn type_rank_llvm(ty: &Type) -> u32 {
         Type::U8 | Type::I8 => 1,
         Type::U16 | Type::I16 => 2,
         Type::U32 | Type::I32 => 3,
-        Type::U64 | Type::I64 => 4,
+        Type::U64 | Type::I64 | Type::Gas => 4,
         Type::U128 | Type::I128 => 5,
         Type::U256 => 6,
         _ => 0,

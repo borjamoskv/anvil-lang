@@ -17,7 +17,6 @@ use tracing::{Instrument, error, info, info_span};
 use crate::core::parser;
 use crate::core::typechecker;
 use crate::engine::codegen;
-use crate::engine::llvm_ir;
 use crate::engine::verifier;
 use sqlx::sqlite::SqlitePool;
 
@@ -649,9 +648,17 @@ async fn build_contract(
 
         // 4. Generate Target Code (Rust, LLVM, or Silicon)
         let output_code = match payload.target.as_str() {
-            "llvm" => llvm_ir::generate_llvm_ir(&program),
             "silicon" => crate::singularity::synthesize_ast_to_verilog(&program),
-            _ => codegen::generate_rust(&program),
+            target => match codegen::generate_native(&program,&type_env,&results,target) {
+                Ok(code)=>code,
+                Err(reason)=>{
+                    counter!("anvil_build_result", "status" => "rejected", "reason" => "generation_failed").increment(1);
+                    return (StatusCode::UNPROCESSABLE_ENTITY, Json(BuildContractResponse {
+                        status:"REJECTED".into(), message:reason,output_code:None,
+                        timestamp: chrono::Utc::now().to_rfc3339(),
+                    })).into_response();
+                }
+            }
         };
 
         counter!("anvil_build_result", "status" => "verified").increment(1);

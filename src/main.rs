@@ -57,6 +57,9 @@ enum Commands {
         /// Target architecture (rust, llvm, silicon)
         #[arg(short, long, default_value = "rust")]
         target: String,
+        /// Compatibility flag. Rust and LLVM infer 256-bit words automatically.
+        #[arg(long)]
+        wide_integers: bool,
         /// Z3 solver timeout per check, in milliseconds
         #[arg(
             long,
@@ -129,8 +132,9 @@ fn main() {
                 file,
                 output,
                 target,
+                wide_integers,
                 timeout,
-            } => cli::cmd_build(&file, &output, &target, timeout),
+            } => cli::cmd_build(&file, &output, &target, timeout, wide_integers),
             Commands::Singularity => singularity::initiate_engine(),
             Commands::Doctor { json } => cli::cmd_doctor(json),
             Commands::Ast { file } => cli::cmd_ast(&file),

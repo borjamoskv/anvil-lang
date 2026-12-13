@@ -26,6 +26,10 @@ pub struct TypeEnv {
     /// Warnings (non-fatal, informational)
     pub warnings: Vec<TypeWarning>,
     pub structs: HashMap<String, StructDef>,
+    pub functions: HashMap<String, FnDef>,
+    pub constants: HashMap<String, ConstDef>,
+    pub sequence_ids: std::collections::BTreeMap<String, u64>,
+    pub symbolic_calls: std::collections::BTreeSet<String>,
     mutability: HashMap<String, bool>,
     mutability_scopes: Vec<HashMap<String, bool>>,
     /// C5-REAL: Topological univalence tracker
@@ -69,10 +73,26 @@ impl TypeEnv {
             errors: Vec::new(),
             warnings: Vec::new(),
             structs: HashMap::new(),
+            functions: HashMap::new(),
+            constants: HashMap::new(),
+            sequence_ids: Default::default(),
+            symbolic_calls: Default::default(),
             mutability: HashMap::new(),
             mutability_scopes: Vec::new(),
             groupoid: InfinityGroupoid::new(),
         }
+    }
+
+    fn intern_sequence(&mut self, e: &Expr) {
+        let empty = matches!(e,Expr::StringLit(s) if s.is_empty());
+        // The verifier only observes equality. Use an injective table over
+        // complete literals, reserving zero for the empty value of each type.
+        let id = if empty {
+            0
+        } else {
+            self.sequence_ids.len() as u64 + 1
+        };
+        self.sequence_ids.entry(e.sequence_key()).or_insert(id);
     }
 
     pub fn bind_mut(&mut self, name: String, ty: Type, is_mut: bool) {
@@ -255,6 +275,18 @@ impl Default for TypeEnv {
 pub fn check_program(program: &Program) -> TypeEnv {
     let mut env = TypeEnv::new();
 
+    // Collect signatures before bodies so callers may precede their definitions.
+    for item in &program.items {
+        if let Item::Function(f) = item {
+            if env.functions.insert(f.name.clone(), f.clone()).is_some() {
+                env.errors.push(TypeError {
+                    location: f.name.clone(),
+                    message: format!("Duplicate function '{}'", f.name),
+                });
+            }
+        }
+    }
+    resolve_constants(program, &mut env);
     // Register all struct definitions first
     for item in &program.items {
         if let Item::Struct(s) = item {
@@ -267,7 +299,7 @@ pub fn check_program(program: &Program) -> TypeEnv {
             Item::Function(f) => check_function(f, &mut env),
             Item::Contract(c) => check_contract(c, &mut env),
             Item::Struct(_) => {} // Struct definitions are type declarations
-            Item::Const(c) => check_const(c, &mut env),
+            Item::Const(_) => {}
             Item::GhostVar(g) => {
                 // Ghost variables: bind in proof domain
                 check_declared_expr(
@@ -299,16 +331,28 @@ fn check_function(func: &FnDef, env: &mut TypeEnv) {
     env.push_scope();
 
     // Bind params and register constraints
+    let mut names = std::collections::HashSet::new();
     for param in &func.params {
+        if !names.insert(&param.name) || env.constants.contains_key(&param.name) {
+            env.errors.push(TypeError {
+                location: func.name.clone(),
+                message: format!("Duplicate parameter or constant binding '{}'", param.name),
+            });
+        }
         env.bind_mut(param.name.clone(), param.ty.clone(), param.is_mut);
         env.register_constraints(&param.name, &param.ty);
     }
 
+    env.push_scope();
+    if let Some(t) = &func.return_type {
+        env.bind("result".into(), t.clone());
+    }
+    for inv in func.assumes.iter().chain(&func.invariants) {
+        check_map_terms(&inv.expr, env, &func.name);
+    }
+    env.pop_scope();
     // Check body statements
     check_block(&func.body, env, &func.name, func.return_type.as_ref());
-
-    // Check all nested expressions for valid allocations and type safety
-    check_block_exprs(&func.body, env, &func.name);
 
     // Check for potential overflow in assignments
     check_overflow_safety(func, env);
@@ -327,7 +371,14 @@ fn check_contract(contract: &ContractDef, env: &mut TypeEnv) {
     env.push_scope();
 
     // Bind state variables
+    let mut fields = std::collections::HashSet::new();
     for sv in &contract.state_vars {
+        if !fields.insert(&sv.name) {
+            env.errors.push(TypeError {
+                location: contract.name.clone(),
+                message: format!("Duplicate state field '{}'", sv.name),
+            });
+        }
         if let Some(default) = &sv.default {
             check_declared_expr(
                 &sv.name,
@@ -349,6 +400,7 @@ fn check_contract(contract: &ContractDef, env: &mut TypeEnv) {
 
     // C5-REAL Univalence Hook: Map contract invariants
     for _inv in &contract.invariants {
+        check_map_terms(&_inv.expr, env, &contract.name);
         env.groupoid
             .inject_0_cell(format!("contract_inv_{}", contract.name));
         env.groupoid.establish_1_cell_equivalence(
@@ -360,15 +412,184 @@ fn check_contract(contract: &ContractDef, env: &mut TypeEnv) {
     env.pop_scope();
 }
 
-fn check_const(c: &ConstDef, env: &mut TypeEnv) {
-    check_declared_expr(&c.name, &c.ty, &c.value, &c.name, "Const", env);
-    env.bind(c.name.clone(), c.ty.clone());
+// Fold a dependency only after its value and declared bounds are known.
+// This gives the solver and both native backends the same immutable value.
+fn resolve_constants(program: &Program, env: &mut TypeEnv) {
+    let mut pending = Vec::new();
+    for item in &program.items {
+        if let Item::Const(c) = item {
+            if env.lookup(&c.name).is_some() || env.functions.contains_key(&c.name) {
+                env.errors.push(TypeError {
+                    location: c.name.clone(),
+                    message: format!("Duplicate constant '{}'", c.name),
+                });
+                continue;
+            }
+            env.bind(c.name.clone(), c.ty.clone());
+            pending.push(c);
+        }
+    }
+    while !pending.is_empty() {
+        let before = pending.len();
+        pending.retain(|c| {
+            let resolved = if c.ty == Type::U256 {
+                word_constant(&c.value, &env.constants).map(|w| Expr::BigIntLit(w.decimal()))
+            } else {
+                constant_value(&c.value, &env.constants)
+            };
+            let Some(value) = resolved else {
+                return true;
+            };
+            if !expr_fits_type(&value, &c.ty) {
+                env.errors.push(TypeError {
+                    location: c.name.clone(),
+                    message: format!("Const '{}' does not fit {}", c.name, format_type(&c.ty)),
+                });
+            } else {
+                env.constants.insert(
+                    c.name.clone(),
+                    ConstDef {
+                        value,
+                        ..(*c).clone()
+                    },
+                );
+            }
+            false
+        });
+        if pending.len() == before {
+            for c in pending {
+                env.errors.push(TypeError {location:c.name.clone(),message:format!("Cannot evaluate constant '{}': unresolved or cyclic dependency, unsupported expression or invalid arithmetic", c.name)});
+            }
+            break;
+        }
+    }
+}
+
+fn word_constant(e: &Expr, known: &HashMap<String, ConstDef>) -> Option<crate::core::word::U256> {
+    use crate::core::word::U256;
+    match e {
+        Expr::IntLit(n) => Some(U256::from(u128::try_from(*n).ok()?)),
+        Expr::BigIntLit(n) => U256::from_decimal(n),
+        Expr::Ident(n) => word_constant(&known.get(n)?.value, known),
+        Expr::BinOp { left, op, right } => {
+            let a = word_constant(left, known)?;
+            let b = word_constant(right, known)?;
+            Some(match op {
+                BinOp::Add => a + b,
+                BinOp::Sub => a - b,
+                BinOp::Mul => a * b,
+                BinOp::Div if b != U256::default() => a / b,
+                BinOp::Mod if b != U256::default() => a % b,
+                BinOp::BitXor => a ^ b,
+                BinOp::BitOr => a | b,
+                BinOp::BitAnd => a & b,
+                BinOp::Shl => a << b,
+                BinOp::Shr => a >> b,
+                _ => return None,
+            })
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn fold_array_element(mut e: Expr) -> Expr {
+    match &mut e {
+        Expr::UnaryOp {
+            op: UnaryOp::Neg,
+            operand,
+        } if matches!(operand.as_ref(), Expr::BigIntLit(n) if n==I128_MIN_ABS_DEC) => {
+            return Expr::IntLit(i128::MIN);
+        }
+        Expr::BinOp { left, right, .. } => {
+            for arg in [left, right] {
+                let child = std::mem::replace(&mut **arg, Expr::IntLit(0));
+                **arg = fold_array_element(child);
+            }
+        }
+        Expr::UnaryOp { .. } => {}
+        _ => return e,
+    }
+    // Resolve literal shifts before inferring the width of their siblings.
+    // In [n, 1 << 8] the literal 1 alone must not force an eight-bit shift.
+    if let Expr::BinOp { left, op, right } = &e {
+        if matches!(op, BinOp::Shl | BinOp::Shr | BinOp::Div | BinOp::Mod) {
+            if let Some(n) = word_constant(&e, &HashMap::new()) {
+                let digits = n.decimal();
+                return digits
+                    .parse()
+                    .map(Expr::IntLit)
+                    .unwrap_or(Expr::BigIntLit(digits));
+            }
+        }
+        if let (Expr::IntLit(x), BinOp::Shl | BinOp::Shr, Expr::IntLit(y)) = (&**left, op, &**right)
+        {
+            let count = u32::try_from(*y).unwrap_or(u32::MAX);
+            return Expr::IntLit(if *op == BinOp::Shl {
+                x.checked_shl(count).unwrap_or(0)
+            } else {
+                x.checked_shr(count).unwrap_or(if *x < 0 { -1 } else { 0 })
+            });
+        }
+    }
+    constant_value(&e, &HashMap::new()).unwrap_or(e)
+}
+
+fn constant_value(e: &Expr, known: &HashMap<String, ConstDef>) -> Option<Expr> {
+    match e {
+        Expr::IntLit(_) | Expr::BigIntLit(_) | Expr::BoolLit(_) => Some(e.clone()),
+        Expr::Ident(n) => known.get(n).map(|c| c.value.clone()),
+        Expr::UnaryOp { op, operand } => match (op, constant_value(operand, known)?) {
+            (UnaryOp::Neg, Expr::IntLit(n)) => Some(Expr::IntLit(n.checked_neg()?)),
+            (UnaryOp::Not, Expr::BoolLit(b)) => Some(Expr::BoolLit(!b)),
+            _ => None,
+        },
+        Expr::BinOp { left, op, right } => {
+            let (Expr::IntLit(a), Expr::IntLit(b)) =
+                (constant_value(left, known)?, constant_value(right, known)?)
+            else {
+                return None;
+            };
+            let n = match op {
+                BinOp::Add => a.checked_add(b)?,
+                BinOp::Sub => a.checked_sub(b)?,
+                BinOp::Mul => a.checked_mul(b)?,
+                BinOp::Div => a.checked_div(b)?,
+                BinOp::Mod => a.checked_rem(b)?,
+                BinOp::BitAnd => a & b,
+                BinOp::BitOr => a | b,
+                BinOp::BitXor => a ^ b,
+                _ => return None,
+            };
+            Some(Expr::IntLit(n))
+        }
+        _ => None,
+    }
 }
 
 fn check_block(block: &Block, env: &mut TypeEnv, fn_name: &str, expected_return: Option<&Type>) {
     env.push_scope();
 
     for stmt in &block.stmts {
+        if let Stmt::Let {
+            name,
+            ty: Some(ty @ Type::Map(_, _)),
+            is_mut,
+            value,
+        } = stmt
+        {
+            if !value.empty_map() || env.lookup(name).is_some() {
+                env.errors.push(TypeError {
+                    location: fn_name.into(),
+                    message: format!(
+                        "Map '{name}' requires a fresh binding initialized with Map()"
+                    ),
+                });
+            }
+            env.bind_mut(name.clone(), ty.clone(), *is_mut);
+            continue;
+        }
+        // Check arguments before a local declaration shadows its initializer.
+        check_stmt_exprs(stmt, env, fn_name);
         match stmt {
             Stmt::Let {
                 name,
@@ -392,7 +613,7 @@ fn check_block(block: &Block, env: &mut TypeEnv, fn_name: &str, expected_return:
                     env.register_constraints(name, inferred);
                 }
             }
-            Stmt::Assign { target, value, .. } => {
+            Stmt::Assign { target, value, op } => {
                 if let Some(undefined) = undefined_ident(value, env) {
                     env.errors.push(TypeError {
                         message: format!("Use of undefined variable '{}'", undefined),
@@ -412,7 +633,36 @@ fn check_block(block: &Block, env: &mut TypeEnv, fn_name: &str, expected_return:
                     }),
                     Some(tt) => {
                         if let LValue::Ident(name) = target {
+                            if tt.is_sequence() && *op != AssignOp::Assign {
+                                env.errors.push(TypeError {
+                                    message: "Sequences only support plain assignment".into(),
+                                    location: fn_name.into(),
+                                });
+                            }
                             check_declared_expr(name, tt, value, fn_name, "Assignment", env);
+                        } else if let LValue::Index { object, indices } = target {
+                            if let Some(item) =
+                                check_indices(object, indices.iter().collect(), env, fn_name)
+                            {
+                                if *op != AssignOp::Assign
+                                    && !is_signed(&item)
+                                    && !is_unsigned(&item)
+                                {
+                                    env.errors.push(TypeError {
+                                        location: fn_name.into(),
+                                        message: "Compound assignment requires numeric map values"
+                                            .into(),
+                                    });
+                                }
+                                check_declared_expr(
+                                    object,
+                                    &item,
+                                    value,
+                                    fn_name,
+                                    "Map value",
+                                    env,
+                                );
+                            }
                         }
                         if let Some(is_mut) = env.lookup_mut(base_name) {
                             if !is_mut {
@@ -437,6 +687,11 @@ fn check_block(block: &Block, env: &mut TypeEnv, fn_name: &str, expected_return:
                 }
                 if let Some(expected) = expected_return {
                     check_declared_expr(fn_name, expected, expr, fn_name, "Return", env);
+                } else {
+                    env.errors.push(TypeError {
+                        location: fn_name.into(),
+                        message: "Cannot return a value from a unit function".into(),
+                    });
                 }
             }
             Stmt::Ghost {
@@ -480,8 +735,13 @@ fn check_block(block: &Block, env: &mut TypeEnv, fn_name: &str, expected_return:
                 }
             }
             Stmt::While {
-                condition, body, ..
+                condition,
+                body,
+                invariants,
             } => {
+                for inv in invariants {
+                    check_map_terms(&inv.expr, env, fn_name);
+                }
                 check_bool_expr(condition, env, fn_name, "while condition");
                 check_block(body, env, fn_name, expected_return);
             }
@@ -610,6 +870,7 @@ fn block_contains_fncall(block: &Block) -> bool {
 
 fn undefined_ident(expr: &Expr, env: &TypeEnv) -> Option<String> {
     match expr {
+        Expr::ArrayLit(xs) => xs.iter().find_map(|x| undefined_ident(x, env)),
         Expr::Ident(name) => env.lookup(name).is_none().then(|| name.clone()),
         Expr::BinOp { left, right, .. } => {
             undefined_ident(left, env).or_else(|| undefined_ident(right, env))
@@ -761,7 +1022,177 @@ fn signed_bits(ty: &Type) -> Option<u32> {
     }
 }
 
+// Infer a single element type in all three consumers. A variable fixes
+// its width. Literals can adapt to that width if every value fits.
+pub(crate) fn array_type(elements: &[Expr], infer: &dyn Fn(&Expr) -> Option<Type>) -> Option<Type> {
+    let Some(first) = elements.iter().find(|x| !x.is_sequence_literal()) else {
+        return array_literal_type(elements);
+    };
+    let ty = array_element_type(first, infer)?;
+    if !ty.is_map_atom()
+        || !elements.iter().all(|x| {
+            expr_fits_type(x, &ty)
+                || (!x.is_sequence_literal() && array_element_type(x, infer).as_ref() == Some(&ty))
+        })
+    {
+        return None;
+    }
+    Some(Type::Array(Box::new(ty)))
+}
+
+pub(crate) fn array_comparison_type(
+    left: &Expr,
+    right: &Expr,
+    lt: Option<Type>,
+    rt: Option<Type>,
+) -> Option<Type> {
+    if let Some(ty) = &rt {
+        if expr_fits_type(left, ty) {
+            return rt;
+        }
+    }
+    if matches!(right, Expr::ArrayLit(_)) {
+        lt
+    } else {
+        rt
+    }
+}
+
+// Keep operand widths separate from the result. Comparisons produce bool,
+// and a shift count must be checked before narrowing it to the left width.
+pub(crate) struct ArrayOperation {
+    pub left: Type,
+    pub right: Type,
+    pub result: Type,
+}
+
+pub(crate) fn array_operation(
+    left: &Expr,
+    op: &BinOp,
+    right: &Expr,
+    infer: &dyn Fn(&Expr) -> Option<Type>,
+) -> Option<ArrayOperation> {
+    let numeric = |t: &Type| is_unsigned(t) || is_signed(t);
+    if matches!(op, BinOp::Shl | BinOp::Shr) {
+        let count = array_element_type(right, infer)?;
+        let ty = if !right.is_sequence_literal() && expr_fits_type(left, &count) {
+            count.clone()
+        } else {
+            array_element_type(left, infer)?
+        };
+        return (numeric(&ty) && numeric(&count)).then(|| ArrayOperation {
+            left: ty.clone(),
+            right: count,
+            result: ty,
+        });
+    }
+    let ty = if left.is_sequence_literal() && right.is_sequence_literal() {
+        let Type::Array(inner) = array_literal_type(&[left.clone(), right.clone()])? else {
+            return None;
+        };
+        *inner
+    } else {
+        let (typed, other) = if left.is_sequence_literal() {
+            (right, left)
+        } else {
+            (left, right)
+        };
+        let ty = array_element_type(typed, infer)?;
+        if !expr_fits_type(other, &ty) && array_element_type(other, infer)? != ty {
+            return None;
+        }
+        ty
+    };
+    let result = match op {
+        BinOp::And | BinOp::Or if ty == Type::Bool => Type::Bool,
+        BinOp::Eq | BinOp::Neq if ty.is_map_atom() => Type::Bool,
+        BinOp::Lt | BinOp::Lte | BinOp::Gt | BinOp::Gte if numeric(&ty) => Type::Bool,
+        BinOp::Add
+        | BinOp::Sub
+        | BinOp::Mul
+        | BinOp::Div
+        | BinOp::Mod
+        | BinOp::BitXor
+        | BinOp::BitAnd
+        | BinOp::BitOr
+            if numeric(&ty) =>
+        {
+            ty.clone()
+        }
+        _ => return None,
+    };
+    Some(ArrayOperation {
+        left: ty.clone(),
+        right: ty,
+        result,
+    })
+}
+
+pub(crate) fn array_element_type(e: &Expr, infer: &dyn Fn(&Expr) -> Option<Type>) -> Option<Type> {
+    match e {
+        Expr::ArrayLit(xs) => array_type(xs, infer),
+        Expr::Ident(_) | Expr::Index { .. } | Expr::FnCall { .. } => infer(e),
+        Expr::UnaryOp { op, operand } => {
+            let ty = array_element_type(operand, infer)?;
+            match op {
+                UnaryOp::Not if ty == Type::Bool => Some(ty),
+                UnaryOp::Neg if is_signed(&ty) => Some(ty),
+                _ => None,
+            }
+        }
+        Expr::BinOp { left, op, right } => Some(array_operation(left, op, right, infer)?.result),
+        _ if e.is_sequence_literal() => {
+            let Type::Array(inner) = array_literal_type(std::slice::from_ref(e))? else {
+                return None;
+            };
+            Some(*inner)
+        }
+        _ => None,
+    }
+}
+
+fn array_literal_type(elements: &[Expr]) -> Option<Type> {
+    let ty = if elements.is_empty() {
+        Type::U8
+    } else if let Some(ty) = [
+        Type::U8,
+        Type::U16,
+        Type::U32,
+        Type::U64,
+        Type::U128,
+        Type::U256,
+        Type::I8,
+        Type::I16,
+        Type::I32,
+        Type::I64,
+        Type::I128,
+        Type::Bool,
+        Type::String,
+        Type::Address,
+    ]
+    .into_iter()
+    .find(|ty| elements.iter().all(|v| expr_fits_type(v, ty)))
+    {
+        ty
+    } else {
+        elements
+            .iter()
+            .filter_map(|v| {
+                if let Expr::ArrayLit(xs) = v {
+                    array_literal_type(xs)
+                } else {
+                    None
+                }
+            })
+            .find(|ty| elements.iter().all(|v| expr_fits_type(v, ty)))?
+    };
+    Some(Type::Array(Box::new(ty)))
+}
+
 fn expr_fits_type(expr: &Expr, expected: &Type) -> bool {
+    if let (Expr::ArrayLit(xs), Type::Array(ty)) = (expr, expected) {
+        return ty.is_map_atom() && xs.iter().all(|v| expr_fits_type(v, ty));
+    }
     match (expr, expected) {
         (Expr::BoolLit(_), Type::Bool)
         | (Expr::StringLit(_), Type::String)
@@ -824,10 +1255,15 @@ fn infer_expr_type(expr: &Expr, env: &TypeEnv) -> Option<Type> {
         Expr::BigIntLit(_) => Some(Type::U256),
         Expr::FloatLit(_) => None, // No float type yet
         Expr::BoolLit(_) => Some(Type::Bool),
+        Expr::ArrayLit(xs) => array_type(xs, &|e| infer_expr_type(e, env)),
         Expr::StringLit(_) => Some(Type::String),
         Expr::AddressLit(_) => Some(Type::Address),
         Expr::HexLit(_) => Some(Type::U256),
-        Expr::Ident(name) => env.lookup(name).cloned(),
+        Expr::Ident(name) => env.lookup(name.trim_end_matches('\'')).cloned(),
+        Expr::Index { object, .. } => match infer_expr_type(object, env)? {
+            Type::Map(_, value) => Some(*value),
+            _ => None,
+        },
         Expr::BinOp { left, op, right } => {
             let lt = infer_expr_type(left, env);
             let rt = infer_expr_type(right, env);
@@ -854,12 +1290,10 @@ fn infer_expr_type(expr: &Expr, env: &TypeEnv) -> Option<Type> {
             UnaryOp::Not => Some(Type::Bool),
             UnaryOp::Neg => infer_negated_expr_type(operand, env),
         },
-        Expr::FnCall { name, .. } => {
-            // Would need function signature registry for full inference
-            // For now, return None (unknown)
-            let _ = name;
-            None
-        }
+        Expr::FnCall { name, .. } => env
+            .functions
+            .get(name)
+            .map(|f| f.return_type.clone().unwrap_or(Type::Unit)),
         Expr::Alloc { arena, value } => {
             let arena_ty = infer_expr_type(arena, env);
             match arena_ty {
@@ -1092,8 +1526,193 @@ fn type_is_fixed_size(ty: &Type, env: &TypeEnv) -> bool {
     check_recursive(ty, env, &mut visited)
 }
 
+// Never silently truncate a key in a specification to the map's key width.
+fn check_map_terms(inv: &InvariantExpr, env: &mut TypeEnv, location: &str) {
+    fn term_type(t: &InvTerm, env: &TypeEnv) -> Option<Type> {
+        match t {
+            InvTerm::Var { name, .. } => env.lookup(name).cloned(),
+            InvTerm::Index { object, .. } => Some(env.lookup(object)?.map_parts().1.clone()),
+            InvTerm::Sequence(e) => infer_expr_type(e, env),
+            _ => None,
+        }
+    }
+    // Type-check both snapshots through the same declared bindings without
+    // accepting post-state names in executable code.
+    fn binding_names(e: &mut Expr) {
+        match e {
+            Expr::Ident(n) if n.ends_with('\'') => {
+                n.pop();
+            }
+            Expr::ArrayLit(xs) | Expr::FnCall { args: xs, .. } => {
+                xs.iter_mut().for_each(binding_names)
+            }
+            Expr::BinOp { left, right, .. }
+            | Expr::Index {
+                object: left,
+                index: right,
+            } => {
+                binding_names(left);
+                binding_names(right);
+            }
+            Expr::UnaryOp { operand, .. } => binding_names(operand),
+            _ => {}
+        }
+    }
+
+    fn term(t: &InvTerm, env: &mut TypeEnv, location: &str) {
+        match t {
+            InvTerm::Sequence(e) => {
+                let mut value = e.clone();
+                binding_names(&mut value);
+                check_expr(&value, env, location);
+            }
+            InvTerm::Index {
+                object, indices, ..
+            } => {
+                let ty = env.lookup(object).cloned().unwrap_or(Type::Unit);
+                let (keys, _) = ty.map_parts();
+                if keys.is_empty() || keys.len() != indices.len() {
+                    env.errors.push(TypeError {
+                        location: location.into(),
+                        message: format!("Invalid map path for '{object}'"),
+                    });
+                    return;
+                }
+                for (idx, key) in indices.iter().zip(keys) {
+                    term(idx, env, location);
+                    let valid = match idx {
+                        InvTerm::Sequence(e) => {
+                            expr_fits_type(e, key) || infer_expr_type(e, env).as_ref() == Some(key)
+                        }
+                        _ if key.is_sequence() => term_type(idx, env).as_ref() == Some(key),
+                        InvTerm::Literal(n) if *key == Type::Bool => matches!(n, 0 | 1),
+                        InvTerm::Literal(n) if *key == Type::Address => *n >= 0,
+                        InvTerm::Literal(n) => expr_fits_type(&Expr::IntLit(*n), key),
+                        InvTerm::BigLiteral(n) if *key == Type::Address => {
+                            decimal_lte(n, &decimal_minus_one(&decimal_pow2(160)))
+                        }
+                        InvTerm::BigLiteral(n) => expr_fits_type(&Expr::BigIntLit(n.clone()), key),
+                        InvTerm::Var { name, .. } => {
+                            env.lookup(name).is_none_or(|t| types_compatible(t, key))
+                        }
+                        _ => true,
+                    };
+                    if !valid {
+                        env.errors.push(TypeError {
+                            location: location.into(),
+                            message: format!("Invalid {} key for map '{object}'", format_type(key)),
+                        });
+                    }
+                }
+            }
+            InvTerm::BinOp { left, right, .. } => {
+                if [left, right]
+                    .iter()
+                    .any(|e| term_type(e, env).is_some_and(|t| t.is_sequence()))
+                {
+                    env.errors.push(TypeError {
+                        message: "Arithmetic on sequences is undefined".into(),
+                        location: location.into(),
+                    });
+                }
+                term(left, env, location);
+                term(right, env, location);
+            }
+            InvTerm::FnCall { args, .. } => {
+                for arg in args {
+                    term(arg, env, location);
+                }
+            }
+            _ => {}
+        }
+    }
+    match inv {
+        InvariantExpr::Comparison { left, right, op } => {
+            let a = term_type(left, env);
+            let b = term_type(right, env);
+            if a.as_ref().is_some_and(Type::is_sequence)
+                || b.as_ref().is_some_and(Type::is_sequence)
+            {
+                let compatible = matches!((&**left,&b),(InvTerm::Sequence(e),Some(t)) if expr_fits_type(e,t))
+                    || matches!((&**right,&a),(InvTerm::Sequence(e),Some(t)) if expr_fits_type(e,t))
+                    || a == b;
+                if !compatible || !matches!(op, CmpOp::Eq | CmpOp::Neq) {
+                    env.errors.push(TypeError {
+                        message: "Expected equality of compatible sequence types".into(),
+                        location: location.into(),
+                    });
+                }
+            }
+            term(left, env, location);
+            term(right, env, location);
+        }
+        InvariantExpr::And(a, b) | InvariantExpr::Or(a, b) => {
+            check_map_terms(a, env, location);
+            check_map_terms(b, env, location);
+        }
+        InvariantExpr::Not(a) => check_map_terms(a, env, location),
+        InvariantExpr::Forall { domain, body, .. } | InvariantExpr::Exists { domain, body, .. } => {
+            if term_type(domain, env).is_some_and(|t| t.is_sequence()) {
+                env.errors.push(TypeError {
+                    message: "Expected a numeric quantifier bound".into(),
+                    location: location.into(),
+                });
+            }
+            term(domain, env, location);
+            check_map_terms(body, env, location);
+        }
+        InvariantExpr::True => {}
+    }
+}
+
+fn check_indices(
+    object: &str,
+    indices: Vec<&Expr>,
+    env: &mut TypeEnv,
+    location: &str,
+) -> Option<Type> {
+    let ty = env.lookup(object).cloned().unwrap_or(Type::Unit);
+    let (keys, leaf) = ty.map_parts();
+    if keys.len() != indices.len() || keys.is_empty() {
+        env.errors.push(TypeError {
+            message: format!(
+                "'{object}' expects {} map indices, got {}",
+                keys.len(),
+                indices.len()
+            ),
+            location: location.into(),
+        });
+        return None;
+    }
+    for (index, key) in indices.into_iter().zip(keys) {
+        check_expr(index, env, location);
+        if let Some(name) = undefined_ident(index, env) {
+            env.errors.push(TypeError {
+                message: format!("Undefined map key '{name}'"),
+                location: location.into(),
+            });
+        }
+        check_declared_expr(object, key, index, location, "Map key", env);
+    }
+    Some(leaf.clone())
+}
+
 fn check_expr(expr: &Expr, env: &mut TypeEnv, location: &str) {
     match expr {
+        Expr::StringLit(_) => env.intern_sequence(expr),
+        Expr::ArrayLit(xs) => {
+            for x in xs {
+                check_expr(x, env, location);
+            }
+            if infer_expr_type(expr, env).is_none() {
+                env.errors.push(TypeError {
+                    message:
+                        "Expected uniform array elements with a known type and compatible operands"
+                            .into(),
+                    location: location.into(),
+                });
+            }
+        }
         Expr::Alloc { arena, value } => {
             check_expr(arena, env, location);
             check_expr(value, env, location);
@@ -1143,30 +1762,148 @@ fn check_expr(expr: &Expr, env: &mut TypeEnv, location: &str) {
                 }
             }
         }
-        Expr::BinOp { left, right, .. } => {
+        Expr::BinOp { left, op, right } => {
             check_expr(left, env, location);
             check_expr(right, env, location);
+            if let (Some(a), Some(b)) = (infer_expr_type(left, env), infer_expr_type(right, env)) {
+                if (a.is_sequence() || b.is_sequence())
+                    && (!matches!(op, BinOp::Eq | BinOp::Neq)
+                        || !(a == b || expr_fits_type(left, &b) || expr_fits_type(right, &a)))
+                {
+                    env.errors.push(TypeError {
+                        message: "Expected equality of compatible sequence types".into(),
+                        location: location.into(),
+                    });
+                }
+                if (a == Type::U256 || b == Type::U256)
+                    && (!is_unsigned(&a)
+                        || !is_unsigned(&b)
+                        || matches!(op, BinOp::And | BinOp::Or))
+                {
+                    env.errors.push(TypeError {
+                        message: "u256 requires unsigned integer operands".into(),
+                        location: location.into(),
+                    });
+                }
+            }
         }
         Expr::UnaryOp { operand, .. } => {
             check_expr(operand, env, location);
+            if infer_expr_type(operand, env).is_some_and(|t| t.is_sequence()) {
+                env.errors.push(TypeError {
+                    message: "Invalid unary operator for a sequence".into(),
+                    location: location.into(),
+                });
+            }
+            if infer_expr_type(operand, env) == Some(Type::U256)
+                && !matches!(operand.as_ref(), Expr::BigIntLit(_))
+            {
+                env.errors.push(TypeError {
+                    message: "Invalid unary operator for u256".into(),
+                    location: location.into(),
+                });
+            }
         }
-        Expr::FnCall { args, .. } => {
+        Expr::FnCall { name, args } => {
             for arg in args {
                 check_expr(arg, env, location);
             }
+            let Some(f) = env.functions.get(name) else {
+                // Uninterpreted calls retain congruence in proofs, but have no runtime body.
+                if env.symbolic_calls.insert(name.clone()) {
+                    env.warnings.push(TypeWarning {
+                        location: location.into(),
+                        message: format!(
+                            "Unresolved function '{name}' is symbolic only and cannot be emitted"
+                        ),
+                    });
+                }
+                return;
+            };
+            if args.len() != f.params.len() {
+                env.errors.push(TypeError {
+                    location: location.into(),
+                    message: format!(
+                        "Function '{name}' expects {} argument(s), got {}",
+                        f.params.len(),
+                        args.len()
+                    ),
+                });
+                return;
+            }
+            let mut borrowed = HashMap::new();
+            for (index, (arg, param)) in args.iter().zip(&f.params).enumerate() {
+                if let Type::Map(_, _) = &param.ty {
+                    let Expr::Ident(n) = arg else {
+                        env.errors.push(TypeError {
+                            message: "Pass a map by name".into(),
+                            location: location.into(),
+                        });
+                        continue;
+                    };
+                    if (param.is_mut && env.lookup_mut(n) != Some(true))
+                        || borrowed
+                            .insert(n, param.is_mut)
+                            .is_some_and(|prior| prior || param.is_mut)
+                    {
+                        env.errors.push(TypeError {
+                            message: format!("Map '{n}' requires an exclusive mutable binding"),
+                            location: location.into(),
+                        });
+                    }
+                }
+                if expr_fits_type(arg, &param.ty)
+                    || (matches!(arg, Expr::BinOp { .. })
+                        && constant_value(arg, &HashMap::new())
+                            .is_some_and(|literal| expr_fits_type(&literal, &param.ty)))
+                {
+                    continue;
+                }
+                let actual = infer_expr_type(arg, env);
+                if param.ty == Type::U256 && actual.as_ref().is_some_and(is_unsigned) {
+                    continue;
+                }
+                if actual.as_ref() != Some(&param.ty) {
+                    let got = actual
+                        .as_ref()
+                        .map(format_type)
+                        .unwrap_or_else(|| "unknown".into());
+                    env.errors.push(TypeError {
+                        location: location.into(),
+                        message: format!(
+                            "Argument {} of '{name}' expects {}, got {got}",
+                            index + 1,
+                            format_type(&param.ty)
+                        ),
+                    });
+                }
+            }
         }
-        Expr::MethodCall { object, args, .. } => {
+        Expr::MethodCall {
+            object,
+            method,
+            args,
+        } => {
             check_expr(object, env, location);
             for arg in args {
                 check_expr(arg, env, location);
             }
+            let receiver = infer_expr_type(object, env)
+                .as_ref()
+                .map(format_type)
+                .unwrap_or_else(|| "unknown".into());
+            env.errors.push(TypeError {
+                location: location.into(),
+                message: format!("No method '{method}' defined for receiver of type {receiver}"),
+            });
         }
         Expr::FieldAccess { object, .. } => {
             check_expr(object, env, location);
         }
-        Expr::Index { object, index } => {
-            check_expr(object, env, location);
-            check_expr(index, env, location);
+        Expr::Index { .. } => {
+            if let Some((name, keys)) = expr.map_path() {
+                check_indices(name, keys, env, location);
+            }
         }
         Expr::If {
             condition,
@@ -1188,43 +1925,32 @@ fn check_expr(expr: &Expr, env: &mut TypeEnv, location: &str) {
 
 fn check_block_exprs(block: &Block, env: &mut TypeEnv, location: &str) {
     for stmt in &block.stmts {
-        match stmt {
-            Stmt::Let { value, .. } | Stmt::Assign { value, .. } | Stmt::Ghost { value, .. } => {
-                check_expr(value, env, location);
-            }
-            Stmt::Return(Some(expr))
-            | Stmt::Assert {
-                condition: expr, ..
-            } => {
-                check_expr(expr, env, location);
-            }
-            Stmt::If {
-                condition,
-                then_block,
-                else_block,
-            } => {
-                check_expr(condition, env, location);
-                check_block_exprs(then_block, env, location);
-                if let Some(eb) = else_block {
-                    check_block_exprs(eb, env, location);
-                }
-            }
-            Stmt::While {
-                condition, body, ..
-            } => {
-                check_expr(condition, env, location);
-                check_block_exprs(body, env, location);
-            }
-            Stmt::Emit { args, .. } => {
-                for arg in args {
-                    check_expr(arg, env, location);
-                }
-            }
-            Stmt::Expr(expr) => {
-                check_expr(expr, env, location);
-            }
-            _ => {}
+        check_stmt_exprs(stmt, env, location);
+    }
+}
+
+fn check_stmt_exprs(stmt: &Stmt, env: &mut TypeEnv, location: &str) {
+    match stmt {
+        Stmt::Let { value, .. }
+        | Stmt::Assign { value, .. }
+        | Stmt::Ghost { value, .. }
+        | Stmt::Return(Some(value))
+        | Stmt::Expr(value)
+        | Stmt::Assert {
+            condition: value, ..
         }
+        | Stmt::If {
+            condition: value, ..
+        }
+        | Stmt::While {
+            condition: value, ..
+        } => check_expr(value, env, location),
+        Stmt::Emit { args, .. } => {
+            for arg in args {
+                check_expr(arg, env, location);
+            }
+        }
+        Stmt::Return(None) => {}
     }
 }
 

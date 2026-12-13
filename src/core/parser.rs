@@ -5,11 +5,48 @@
 use crate::core::ast::*;
 use crate::core::typechecker::format_type;
 use pest::Parser;
+use pest::iterators::Pairs;
+use pest::pratt_parser::{Assoc, Op, PrattParser};
 use pest_derive::Parser;
+use std::sync::LazyLock;
 
 #[derive(Parser)]
 #[grammar = "src/core/grammar.pest"]
 pub struct AnvilParser;
+
+// Keep arithmetic in the program and its proof obligations on the same precedence table.
+static BINARY_OPS: LazyLock<PrattParser<Rule>> = LazyLock::new(|| {
+    let left = |rule| Op::infix(rule, Assoc::Left);
+    PrattParser::new()
+        .op(left(Rule::or_op))
+        .op(left(Rule::and_op))
+        .op(left(Rule::cmp_op))
+        .op(left(Rule::bit_or_op))
+        .op(left(Rule::bit_xor_op))
+        .op(left(Rule::bit_and_op))
+        .op(left(Rule::shift_op))
+        .op(left(Rule::add_expr_op))
+        .op(left(Rule::mul_expr_op))
+});
+
+fn check_comparison_chains(pairs: Pairs<'_, Rule>) -> Result<(), String> {
+    let mut compared = false;
+    for pair in pairs {
+        match pair.as_rule() {
+            Rule::and_op | Rule::or_op => compared = false,
+            Rule::cmp_op if compared => {
+                let (line, column) = pair.as_span().start_pos().line_col();
+                return Err(format!(
+                    "Parse error at {line}:{column}: chained comparisons are ambiguous. \
+                     Use two comparisons joined by &&, e.g. a < b && b < c."
+                ));
+            }
+            Rule::cmp_op => compared = true,
+            _ => {}
+        }
+    }
+    Ok(())
+}
 
 /// Parse an Anvil source file into an AST Program
 pub fn parse_program(source: &str) -> Result<Program, String> {
@@ -59,6 +96,9 @@ fn parse_fn_def(pair: pest::iterators::Pair<Rule>) -> Result<FnDef, String> {
         }
     }
 
+    // Only the tail of a value-producing function (or its final branches)
+    // is an implicit return. A semicolon still denotes an expression statement.
+    lower_block_tails(&mut body, !matches!(return_type, None | Some(Type::Unit)));
     Ok(FnDef {
         name,
         is_pub,
@@ -239,7 +279,7 @@ fn parse_decimal_inv_literal(s: &str) -> Result<InvTerm, String> {
     }
 }
 
-fn hex_to_decimal(hex: &str) -> Result<String, String> {
+pub(crate) fn hex_to_decimal(hex: &str) -> Result<String, String> {
     let digits = hex
         .strip_prefix("0x")
         .or_else(|| hex.strip_prefix("0X"))
@@ -387,20 +427,16 @@ fn parse_invariant_expr(pair: pest::iterators::Pair<Rule>) -> Result<InvariantEx
             Ok(left)
         }
         Rule::comparison_expr => {
-            let mut inners: Vec<_> = pair.into_inner().collect();
-            if inners.len() == 1 {
-                // Single term — wrap as comparison with True
-                let term = parse_inv_additive(inners.remove(0))?;
-                return Ok(InvariantExpr::Comparison {
-                    left: Box::new(term),
-                    op: CmpOp::Neq,
-                    right: Box::new(InvTerm::Literal(0)),
-                });
-            }
-            // left op right
-            let left = parse_inv_additive(inners.remove(0))?;
-            let op = parse_cmp_op(inners.remove(0))?;
-            let right = parse_inv_additive(inners.remove(0))?;
+            let mut inners = pair.into_inner();
+            check_comparison_chains(inners.clone())?;
+            let left = parse_inv_term(inners.next().ok_or("Expected invariant term")?)?;
+            let (op, right) = match inners.next() {
+                Some(op) => (
+                    parse_cmp_op(op)?,
+                    parse_inv_term(inners.next().ok_or("Expected right-hand invariant term")?)?,
+                ),
+                None => (CmpOp::Neq, InvTerm::Literal(0)),
+            };
             Ok(InvariantExpr::Comparison {
                 left: Box::new(left),
                 op,
@@ -418,7 +454,7 @@ fn parse_invariant_expr(pair: pest::iterators::Pair<Rule>) -> Result<InvariantEx
                 .ok_or_else(|| "Expected quantifier variable".to_string())?
                 .as_str()
                 .to_string();
-            let domain = parse_inv_term_from_expr(
+            let domain = parse_inv_term(
                 inners
                     .next()
                     .ok_or_else(|| "Expected quantifier domain".to_string())?,
@@ -453,57 +489,30 @@ fn parse_invariant_expr(pair: pest::iterators::Pair<Rule>) -> Result<InvariantEx
     }
 }
 
-fn parse_inv_additive(pair: pest::iterators::Pair<Rule>) -> Result<InvTerm, String> {
-    let mut inners = pair.into_inner();
-    let first = inners
-        .next()
-        .ok_or_else(|| "Expected additive expression".to_string())?;
-    let mut left = parse_inv_multiplicative(first)?;
-    while let Some(op_pair) = inners.next() {
-        let op_str = op_pair.as_str();
-        let op = match op_str {
-            "+" => ArithOp::Add,
-            "-" => ArithOp::Sub,
-            _ => ArithOp::Add,
-        };
-        let right_pair = inners
-            .next()
-            .ok_or_else(|| "Expected right-hand side of additive expression".to_string())?;
-        let right = parse_inv_multiplicative(right_pair)?;
-        left = InvTerm::BinOp {
-            left: Box::new(left),
-            op,
-            right: Box::new(right),
-        };
-    }
-    Ok(left)
-}
-
-fn parse_inv_multiplicative(pair: pest::iterators::Pair<Rule>) -> Result<InvTerm, String> {
-    let mut inners = pair.into_inner();
-    let first = inners
-        .next()
-        .ok_or_else(|| "Expected multiplicative expression".to_string())?;
-    let mut left = parse_inv_primary(first)?;
-    while let Some(op_pair) = inners.next() {
-        let op_str = op_pair.as_str();
-        let op = match op_str {
-            "*" => ArithOp::Mul,
-            "/" => ArithOp::Div,
-            "%" => ArithOp::Mod,
-            _ => ArithOp::Mul,
-        };
-        let right_pair = inners
-            .next()
-            .ok_or_else(|| "Expected right-hand side of multiplicative expression".to_string())?;
-        let right = parse_inv_primary(right_pair)?;
-        left = InvTerm::BinOp {
-            left: Box::new(left),
-            op,
-            right: Box::new(right),
-        };
-    }
-    Ok(left)
+fn parse_inv_term(pair: pest::iterators::Pair<Rule>) -> Result<InvTerm, String> {
+    BINARY_OPS
+        .map_primary(parse_inv_primary)
+        .map_infix(|left, op, right| {
+            let op = match op.as_str() {
+                "+" => ArithOp::Add,
+                "-" => ArithOp::Sub,
+                "*" => ArithOp::Mul,
+                "/" => ArithOp::Div,
+                "%" => ArithOp::Mod,
+                "<<" => ArithOp::Shl,
+                ">>" => ArithOp::Shr,
+                "&" => ArithOp::BitAnd,
+                "^" => ArithOp::BitXor,
+                "|" => ArithOp::BitOr,
+                other => return Err(format!("Unknown invariant operator '{other}'")),
+            };
+            Ok(InvTerm::BinOp {
+                left: Box::new(left?),
+                op,
+                right: Box::new(right?),
+            })
+        })
+        .parse(pair.into_inner())
 }
 
 fn parse_inv_primary(pair: pest::iterators::Pair<Rule>) -> Result<InvTerm, String> {
@@ -515,6 +524,23 @@ fn parse_inv_primary(pair: pest::iterators::Pair<Rule>) -> Result<InvTerm, Strin
         Rule::hex_lit => {
             let s = pair.as_str();
             parse_hex_inv_literal(s)
+        }
+        Rule::array_lit | Rule::string_lit => {
+            Ok(InvTerm::Sequence(Box::new(sequence_literal(pair)?)))
+        }
+        Rule::bool_lit => Ok(InvTerm::Literal(i128::from(pair.as_str() == "true"))),
+        Rule::index_inv => {
+            let trailing = pair.as_str().ends_with("'");
+            let mut parts = pair.into_inner();
+            let raw = parts.next().ok_or("Missing map")?.as_str();
+            let object = raw.trim_end_matches("'").to_string();
+            let is_post = trailing || raw.ends_with("'");
+            let indices = parts.map(parse_inv_term).collect::<Result<Vec<_>, _>>()?;
+            Ok(InvTerm::Index {
+                object,
+                is_post,
+                indices,
+            })
         }
         Rule::ident_post => {
             let s = pair.as_str();
@@ -549,7 +575,7 @@ fn parse_inv_primary(pair: pest::iterators::Pair<Rule>) -> Result<InvTerm, Strin
                 .into_inner()
                 .next()
                 .ok_or_else(|| "Expected inner type node in AST".to_string())?;
-            parse_inv_additive(inner)
+            parse_inv_term(inner)
         }
         Rule::fn_call_inv => {
             let mut inners = pair.into_inner();
@@ -559,8 +585,8 @@ fn parse_inv_primary(pair: pest::iterators::Pair<Rule>) -> Result<InvTerm, Strin
                 .as_str()
                 .to_string();
             let args: Vec<InvTerm> = inners
-                .filter(|p| p.as_rule() == Rule::additive)
-                .map(parse_inv_additive)
+                .filter(|p| p.as_rule() == Rule::inv_term)
+                .map(parse_inv_term)
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(InvTerm::FnCall { name, args })
         }
@@ -592,20 +618,6 @@ fn parse_inv_primary(pair: pest::iterators::Pair<Rule>) -> Result<InvTerm, Strin
     }
 }
 
-fn parse_inv_term_from_expr(pair: pest::iterators::Pair<Rule>) -> Result<InvTerm, String> {
-    let s = pair.as_str().trim();
-    if s.starts_with("0x") || s.starts_with("0X") {
-        parse_hex_inv_literal(s)
-    } else if s.chars().all(|ch| ch.is_ascii_digit()) {
-        parse_decimal_inv_literal(s)
-    } else {
-        Ok(InvTerm::Var {
-            name: s.to_string(),
-            is_post: false,
-        })
-    }
-}
-
 fn parse_cmp_op(pair: pest::iterators::Pair<Rule>) -> Result<CmpOp, String> {
     Ok(match pair.as_str() {
         "==" => CmpOp::Eq,
@@ -614,14 +626,47 @@ fn parse_cmp_op(pair: pest::iterators::Pair<Rule>) -> Result<CmpOp, String> {
         ">" => CmpOp::Gt,
         "<=" => CmpOp::Lte,
         ">=" => CmpOp::Gte,
-        _ => CmpOp::Eq,
+        op => return Err(format!("Unknown comparison operator '{op}'")),
     })
+}
+
+fn lower_block_tails(block: &mut Block, returns_value: bool) {
+    let count = block.stmts.len();
+    for (index, stmt) in block.stmts.iter_mut().enumerate() {
+        match stmt {
+            Stmt::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                let last = returns_value
+                    && index + 1 == count
+                    && block.expr.is_none()
+                    && else_block.is_some();
+                lower_block_tails(then_block, last);
+                if let Some(other) = else_block {
+                    lower_block_tails(other, last);
+                }
+            }
+            Stmt::While { body, .. } => lower_block_tails(body, false),
+            _ => {}
+        }
+    }
+    if let Some(tail) = block.expr.take() {
+        block.stmts.push(if returns_value {
+            Stmt::Return(Some(*tail))
+        } else {
+            Stmt::Expr(*tail)
+        });
+    }
 }
 
 fn parse_block(pair: pest::iterators::Pair<Rule>) -> Result<Block, String> {
     let mut stmts = Vec::new();
+    let mut expr = None;
     for inner in pair.into_inner() {
         match inner.as_rule() {
+            Rule::expr => expr = Some(Box::new(parse_expr(inner)?)),
             Rule::let_stmt => stmts.push(parse_let_stmt(inner)?),
             Rule::assign_stmt => stmts.push(parse_assign_stmt(inner)?),
             Rule::return_stmt => stmts.push(parse_return_stmt(inner)?),
@@ -640,7 +685,7 @@ fn parse_block(pair: pest::iterators::Pair<Rule>) -> Result<Block, String> {
             _ => {}
         }
     }
-    Ok(Block { stmts, expr: None })
+    Ok(Block { stmts, expr })
 }
 
 fn parse_let_stmt(pair: pest::iterators::Pair<Rule>) -> Result<Stmt, String> {
@@ -683,6 +728,7 @@ fn parse_assign_stmt(pair: pest::iterators::Pair<Rule>) -> Result<Stmt, String> 
         "-=" => AssignOp::SubAssign,
         "*=" => AssignOp::MulAssign,
         "/=" => AssignOp::DivAssign,
+        "%=" => AssignOp::ModAssign,
         "&=" => AssignOp::BitAndAssign,
         "|=" => AssignOp::BitOrAssign,
         "^=" => AssignOp::BitXorAssign,
@@ -699,15 +745,33 @@ fn parse_assign_stmt(pair: pest::iterators::Pair<Rule>) -> Result<Stmt, String> 
 }
 
 fn parse_lvalue(pair: pest::iterators::Pair<Rule>) -> Result<LValue, String> {
-    let s = pair.as_str().trim();
-    if s.contains('.') {
-        let parts: Vec<&str> = s.split('.').collect();
-        Ok(LValue::FieldAccess {
-            object: parts[0].trim().to_string(),
-            field: parts[1].trim().to_string(),
-        })
-    } else {
-        Ok(LValue::Ident(s.to_string()))
+    let mut parts = pair.into_inner();
+    let object = parts
+        .next()
+        .ok_or("Missing assignment target")?
+        .as_str()
+        .to_owned();
+    let Some(part) = parts.next() else {
+        return Ok(LValue::Ident(object));
+    };
+    match part.as_rule() {
+        Rule::expr => {
+            let indices = std::iter::once(part)
+                .chain(parts)
+                .map(|p| {
+                    if p.as_rule() != Rule::expr {
+                        return Err("Expected map index".into());
+                    }
+                    parse_expr(p)
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            Ok(LValue::Index { object, indices })
+        }
+        Rule::ident if parts.next().is_none() => Ok(LValue::FieldAccess {
+            object,
+            field: part.as_str().to_owned(),
+        }),
+        _ => Err("Unsupported assignment target".into()),
     }
 }
 
@@ -803,34 +867,20 @@ fn parse_while_stmt(pair: pest::iterators::Pair<Rule>) -> Result<Stmt, String> {
 }
 
 fn parse_if_stmt(pair: pest::iterators::Pair<Rule>) -> Result<Stmt, String> {
-    let mut condition = Expr::BoolLit(true);
-    let mut then_block = Block {
-        stmts: Vec::new(),
-        expr: None,
-    };
-    let mut else_block = None;
-
-    for inner in pair.into_inner() {
-        match inner.as_rule() {
-            Rule::expr => condition = parse_expr(inner)?,
-            Rule::block => {
-                if then_block.stmts.is_empty() {
-                    then_block = parse_block(inner)?;
-                } else {
-                    else_block = Some(parse_block(inner)?);
-                }
-            }
-            Rule::if_stmt => {
-                // else-if: wrap in a block with a single if statement
-                let nested = parse_if_stmt(inner)?;
-                else_block = Some(Block {
-                    stmts: vec![nested],
-                    expr: None,
-                });
-            }
-            _ => {}
+    let mut parts = pair.into_inner();
+    let condition = parse_expr(parts.next().ok_or("Expected if condition")?)?;
+    let then_block = parse_block(parts.next().ok_or("Expected then block")?)?;
+    let else_block = match parts.next() {
+        Some(branch) if branch.as_rule() == Rule::if_stmt => {
+            // else-if: wrap in a block with a single if statement
+            Some(Block {
+                stmts: vec![parse_if_stmt(branch)?],
+                expr: None,
+            })
         }
-    }
+        Some(branch) => Some(parse_block(branch)?),
+        None => None,
+    };
     Ok(Stmt::If {
         condition,
         then_block,
@@ -839,24 +889,18 @@ fn parse_if_stmt(pair: pest::iterators::Pair<Rule>) -> Result<Stmt, String> {
 }
 
 fn parse_expr(pair: pest::iterators::Pair<Rule>) -> Result<Expr, String> {
-    let mut inners = pair.into_inner();
-    let first = inners
-        .next()
-        .ok_or_else(|| "Expected expression".to_string())?;
-    let mut left = parse_unary(first)?;
-    while let Some(op_pair) = inners.next() {
-        let op = parse_bin_op(op_pair)?;
-        let right_pair = inners
-            .next()
-            .ok_or_else(|| "Expected right-hand side of expression".to_string())?;
-        let right = parse_unary(right_pair)?;
-        left = Expr::BinOp {
-            left: Box::new(left),
-            op,
-            right: Box::new(right),
-        };
-    }
-    Ok(left)
+    let pairs = pair.into_inner();
+    check_comparison_chains(pairs.clone())?;
+    BINARY_OPS
+        .map_primary(parse_unary)
+        .map_infix(|left, op, right| {
+            Ok(Expr::BinOp {
+                left: Box::new(left?),
+                op: parse_bin_op(op)?,
+                right: Box::new(right?),
+            })
+        })
+        .parse(pairs)
 }
 
 fn parse_unary(pair: pest::iterators::Pair<Rule>) -> Result<Expr, String> {
@@ -903,7 +947,7 @@ fn parse_primary(pair: pest::iterators::Pair<Rule>) -> Result<Expr, String> {
             }
         }
         Rule::bool_lit => Ok(Expr::BoolLit(pair.as_str() == "true")),
-        Rule::string_lit => Ok(Expr::StringLit(pair.as_str().trim_matches('"').to_string())),
+        Rule::string_lit | Rule::array_lit => sequence_literal(pair),
         Rule::hex_lit => parse_hex_expr_literal(pair.as_str()),
         Rule::paren_expr => {
             let inner = pair
@@ -935,8 +979,10 @@ fn parse_primary(pair: pest::iterators::Pair<Rule>) -> Result<Expr, String> {
                 .as_str()
                 .to_string();
             let mut args = Vec::new();
+            let mut method = None;
             for inner in inners {
                 match inner.as_rule() {
+                    Rule::ident => method = Some(inner.as_str().to_owned()),
                     Rule::arg_list => {
                         for arg in inner.into_inner() {
                             if arg.as_rule() == Rule::expr {
@@ -948,7 +994,24 @@ fn parse_primary(pair: pest::iterators::Pair<Rule>) -> Result<Expr, String> {
                     _ => {}
                 }
             }
-            Ok(Expr::FnCall { name, args })
+            Ok(match method {
+                Some(method) => Expr::MethodCall {
+                    object: Box::new(Expr::Ident(name)),
+                    method,
+                    args,
+                },
+                None => Expr::FnCall { name, args },
+            })
+        }
+        Rule::index_expr => {
+            let mut parts = pair.into_inner();
+            let object = parts.next().ok_or("Missing map name")?.as_str().to_owned();
+            parts.try_fold(Expr::Ident(object), |object, index| {
+                Ok(Expr::Index {
+                    object: Box::new(object),
+                    index: Box::new(parse_expr(index)?),
+                })
+            })
         }
         Rule::ident_expr | Rule::ident | Rule::ident_post => {
             Ok(Expr::Ident(pair.as_str().to_string()))
@@ -989,7 +1052,7 @@ fn parse_bin_op(pair: pest::iterators::Pair<Rule>) -> Result<BinOp, String> {
         "^" => BinOp::BitXor,
         "<<" => BinOp::Shl,
         ">>" => BinOp::Shr,
-        _ => BinOp::Add,
+        op => return Err(format!("Unknown binary operator '{op}'")),
     })
 }
 
@@ -1113,6 +1176,51 @@ fn parse_contract_def(pair: pest::iterators::Pair<Rule>) -> Result<ContractDef, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operators_group_like_explicit_parentheses() {
+        let tree = |expr: &str| {
+            let program = parse_program(&format!("fn f() {{ return {expr}; }}")).unwrap();
+            serde_json::to_value(program).unwrap()
+        };
+        for (source, grouped) in [
+            ("a + b * c - d % e", "(a + (b * c)) - (d % e)"),
+            ("a - b - c", "(a - b) - c"),
+            ("a / b * c", "(a / b) * c"),
+            ("a << b + c >> d", "(a << (b + c)) >> d"),
+            ("a | b ^ c & d << e", "a | (b ^ (c & (d << e)))"),
+            ("a & b == c | d", "(a & b) == (c | d)"),
+            (
+                "a < b || c >= d && e != f",
+                "(a < b) || ((c >= d) && (e != f))",
+            ),
+            ("!a || b && !c", "(!a) || (b && (!c))"),
+            (
+                "f(-a + b * c, d >> e - 1)",
+                "f((-a) + (b * c), d >> (e - 1))",
+            ),
+            ("(a < b) == (c > d)", "((a < b) == (c > d))"),
+        ] {
+            assert_eq!(tree(source), tree(grouped), "{source}");
+        }
+        assert_ne!(tree("a + b * c"), tree("(a + b) * c"));
+    }
+
+    #[test]
+    fn chained_comparisons_point_to_the_second_operator() {
+        for source in [
+            "fn f() { if 0 < x <= 9 {} }",
+            "fn f() where { 0 < x <= 9 } {}",
+            "fn f() assumes { 0 < x <= 9 } {}",
+            "fn f() { while x > 0 where { 0 < x <= 9 } {} }",
+            "contract C { invariant { 0 < x <= 9 } }",
+        ] {
+            let col = source.find("<=").unwrap() + 1;
+            let error = parse_program(source).unwrap_err();
+            assert!(error.contains(&format!("1:{col}")), "{error}");
+            assert!(error.contains("&&"), "{error}");
+        }
+    }
 
     #[test]
     fn test_parse_simple_fn() {
@@ -1256,5 +1364,42 @@ fn swap(x: u256, y: u256) -> u256
         } else {
             panic!("Expected function");
         }
+    }
+}
+
+fn sequence_literal(pair: pest::iterators::Pair<Rule>) -> Result<Expr, String> {
+    match pair.as_rule() {
+        Rule::string_lit => {
+            let raw = pair.as_str();
+            let inner = &raw[1..raw.len() - 1];
+            let mut s = String::new();
+            let mut chars = inner.chars();
+            while let Some(c) = chars.next() {
+                if c != '\\' {
+                    s.push(c);
+                    continue;
+                }
+                s.push(match chars.next() {
+                    Some('n') => '\n',
+                    Some('t') => '\t',
+                    Some('r') => '\r',
+                    Some('0') => '\0',
+                    Some('"') => '"',
+                    Some('\\') => '\\',
+                    Some(other) => return Err(format!("Invalid escape \\{other}")),
+                    None => return Err("Incomplete escape".into()),
+                });
+            }
+            Ok(Expr::StringLit(s))
+        }
+        Rule::array_lit => pair
+            .into_inner()
+            .map(|pair| {
+                let value = parse_expr(pair)?;
+                Ok(crate::core::typechecker::fold_array_element(value))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Expr::ArrayLit),
+        _ => Err("Invalid array literal".into()),
     }
 }

@@ -21,8 +21,9 @@ item    = _{ fn_def | struct_def | const_def | contract_def | ghost_var }
 contract_def = {
     "contract" ~ ident ~ "{" ~ contract_body ~ "}"
 }
-contract_body = { (state_var | fn_def | invariant_block)* }
-state_var     = { "state" ~ ident ~ ":" ~ type_expr ~ ("=" ~ expr)? ~ ";" }
+contract_body = { (state_decl | fn_def | invariant_block)* }
+state_decl    = _{ "state" ~ (state_var ~ ";" | "{" ~ state_var ~ ("," ~ state_var)* ~ ","? ~ "}") }
+state_var     = { ident ~ ":" ~ type_expr ~ ("=" ~ expr)? }
 
 // --- Function Definition ---
 fn_def = {
@@ -59,12 +60,11 @@ invariant = { invariant_expr }
 // Invariant expressions support:
 // - Pre/post state: x (current), x' (after)
 // - Comparisons: ==, !=, <, >, <=, >=
-// - Arithmetic: +, -, *, /
-// - Logical: &&, ||, !
+// - Numeric: +, -, *, /, %, <<, >>, &, ^, |
+// - Logical: &&, ||
 // - Quantifiers: forall, exists
 // - Function calls for complex predicates
-// Invariant expressions with full logical operator support:
-// Precedence (low → high): || → && → comparison → arithmetic
+// Precedence (low → high): || → && → comparison → numeric term
 invariant_expr = { quantifier | logical_or_expr }
 
 logical_or_expr  = { logical_and_expr ~ (or_inv_op ~ logical_and_expr)* }
@@ -73,11 +73,12 @@ logical_and_expr = { comparison_expr ~ (and_inv_op ~ comparison_expr)* }
 and_inv_op       = { "&&" }
 
 quantifier = {
-    ("forall" | "exists") ~ ident ~ "in" ~ expr ~ ":" ~ invariant_expr
+    quantifier_kind ~ ident ~ "in" ~ inv_term ~ ":" ~ invariant_expr
 }
+quantifier_kind = @{ ("forall" | "exists") ~ !(ASCII_ALPHANUMERIC | "_") }
 
-comparison_expr = { additive ~ (comparison_op ~ additive)* }
-comparison_op   = { "==" | "!=" | "<=" | ">=" | "<" | ">" }
+// Keep repeated comparisons visible so the parser can point at the second operator.
+comparison_expr = { inv_term ~ (cmp_op ~ inv_term)* }
 
 // --- Invariant Block (contract-level invariants) ---
 invariant_block = {
@@ -125,7 +126,7 @@ emit_stmt  = { "emit" ~ ident ~ "(" ~ arg_list? ~ ")" ~ ";" }
 
 let_stmt    = { "let" ~ "mut"? ~ ident ~ (":" ~ type_expr)? ~ "=" ~ expr ~ ";" }
 assign_stmt = { lvalue ~ assign_op ~ expr ~ ";" }
-assign_op   = { "+=" | "-=" | "*=" | "/=" | "&=" | "|=" | "^=" | "<<=" | ">>=" | "=" }
+assign_op   = { "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" | "=" }
 lvalue      = { ident ~ ("." ~ ident | "[" ~ expr ~ "]")* }
 
 if_stmt     = { "if" ~ expr ~ block ~ ("else" ~ (if_stmt | block))? }
@@ -141,7 +142,8 @@ unary = _{ neg | not | primary }
 neg   =  { "-" ~ primary }
 not   =  { "!" ~ primary }
 
-primary = _{ literal | paren_expr | alloc_expr | fn_call | field_access | ident_expr }
+primary = _{ literal | paren_expr | alloc_expr | fn_call | index_expr | field_access | ident_expr }
+index_expr   = { ident_post ~ ("[" ~ expr ~ "]")+ }
 
 paren_expr   = { "(" ~ expr ~ ")" }
 alloc_expr   = { "alloc" ~ "(" ~ expr ~ "," ~ expr ~ ")" }
@@ -151,24 +153,26 @@ ident_expr   = { ident_post }
 
 arg_list = { expr ~ ("," ~ expr)* ~ ","? }
 
-// --- Additive / Multiplicative (for invariants) ---
-additive       = { multiplicative ~ (add_op ~ multiplicative)* }
-add_op         = { "+" | "-" }
-multiplicative = { unary_inv ~ (mul_op ~ unary_inv)* }
-mul_op         = { "*" | "/" | "%" }
+// --- Numeric terms share binary operators and precedence with function bodies. ---
+inv_term       = { unary_inv ~ (numeric_op ~ unary_inv)* }
 unary_inv      = _{ neg_inv | primary_inv }
 neg_inv        =  { "-" ~ primary_inv }
-primary_inv    = _{ literal | paren_inv | fn_call_inv | field_access_inv | ident_post }
-paren_inv      =  { "(" ~ additive ~ ")" }
-fn_call_inv    =  { ident ~ "(" ~ (additive ~ ("," ~ additive)*)? ~ ")" }
+primary_inv    = _{ literal | paren_inv | fn_call_inv | index_inv | field_access_inv | ident_post }
+index_inv = { ident_post ~ ("[" ~ inv_term ~ "]")+ ~ "'"? }
+paren_inv      =  { "(" ~ inv_term ~ ")" }
+fn_call_inv    =  { ident ~ "(" ~ (inv_term ~ ("," ~ inv_term)*)? ~ ")" }
 field_access_inv = { ident ~ ("." ~ ident_post)+ }
 
 // --- Binary Operators ---
-binary_op = _{ and_op | or_op | cmp_op | bit_op | add_expr_op | mul_expr_op }
+binary_op = _{ and_op | or_op | numeric_op | cmp_op }
+numeric_op = _{ shift_op | bit_and_op | bit_xor_op | bit_or_op | add_expr_op | mul_expr_op }
 and_op      = { "&&" }
 or_op       = { "||" }
 cmp_op      = { "==" | "!=" | "<=" | ">=" | "<" | ">" }
-bit_op      = { "<<" | ">>" | "&" | "|" | "^" }
+shift_op    = { "<<" | ">>" }
+bit_and_op  = @{ "&" ~ !"&" }
+bit_xor_op  = { "^" }
+bit_or_op   = @{ "|" ~ !"|" }
 add_expr_op = { "+" | "-" }
 mul_expr_op = { "*" | "/" | "%" }
 
@@ -178,9 +182,10 @@ ident      = @{ (ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_")* }
 ident_post = @{ ident ~ "'"? }
 
 // --- Literals ---
-literal    = _{ bool_lit | hex_lit | num_lit | string_lit | address_lit }
+array_lit = { "[" ~ (expr ~ ("," ~ expr)* ~ ","?)? ~ "]" }
+literal    = _{ array_lit | bool_lit | hex_lit | num_lit | string_lit | address_lit }
 bool_lit   = { "true" | "false" }
 hex_lit    = @{ "0x" ~ ASCII_HEX_DIGIT+ }
 num_lit    = @{ ASCII_DIGIT+ ~ ("." ~ ASCII_DIGIT+)? }
-string_lit = @{ "\"" ~ (!"\"" ~ ANY)* ~ "\"" }
+string_lit = @{ "\"" ~ ("\\" ~ ANY | !"\"" ~ ANY)* ~ "\"" }
 address_lit = @{ "0x" ~ ASCII_HEX_DIGIT{40} }

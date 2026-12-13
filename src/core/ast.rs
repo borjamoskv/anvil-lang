@@ -126,6 +126,12 @@ pub enum InvariantExpr {
 
 #[derive(Debug, Clone, Serialize)]
 pub enum InvTerm {
+    Sequence(Box<Expr>),
+    Index {
+        object: String,
+        indices: Vec<InvTerm>,
+        is_post: bool,
+    },
     Var {
         name: String,
         is_post: bool,
@@ -185,6 +191,7 @@ pub enum Expr {
     FloatLit(f64),
     BoolLit(bool),
     StringLit(String),
+    ArrayLit(Vec<Expr>),
     HexLit(String),
     AddressLit(String),
     Ident(String),
@@ -278,7 +285,7 @@ pub enum Stmt {
 pub enum LValue {
     Ident(String),
     FieldAccess { object: String, field: String },
-    Index { object: String, index: Box<Expr> },
+    Index { object: String, indices: Vec<Expr> },
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -340,9 +347,104 @@ pub enum AssignOp {
     SubAssign,
     MulAssign,
     DivAssign,
+    ModAssign,
     BitAndAssign,
     BitOrAssign,
     BitXorAssign,
     ShlAssign,
     ShrAssign,
+}
+
+impl AssignOp {
+    pub fn binary(&self) -> Option<BinOp> {
+        Some(match self {
+            Self::Assign => return None,
+            Self::AddAssign => BinOp::Add,
+            Self::SubAssign => BinOp::Sub,
+            Self::MulAssign => BinOp::Mul,
+            Self::DivAssign => BinOp::Div,
+            Self::ModAssign => BinOp::Mod,
+            Self::BitAndAssign => BinOp::BitAnd,
+            Self::BitOrAssign => BinOp::BitOr,
+            Self::BitXorAssign => BinOp::BitXor,
+            Self::ShrAssign => BinOp::Shr,
+            Self::ShlAssign => BinOp::Shl,
+        })
+    }
+}
+
+impl Expr {
+    pub fn is_sequence_literal(&self) -> bool {
+        match self {
+            Self::ArrayLit(xs) => xs.iter().all(Self::is_sequence_literal),
+            Self::IntLit(_)
+            | Self::BigIntLit(_)
+            | Self::StringLit(_)
+            | Self::AddressLit(_)
+            | Self::BoolLit(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn sequence_key(&self) -> String {
+        // Preserve the full tree, including element boundaries and embedded zeros.
+        format!(
+            "$sequence.{}",
+            serde_json::to_string(self).expect("literal AST is serializable")
+        )
+    }
+
+    pub fn map_path(&self) -> Option<(&str, Vec<&Expr>)> {
+        let mut keys = Vec::new();
+        let mut e = self;
+        while let Self::Index { object, index } = e {
+            keys.push(index.as_ref());
+            e = object;
+        }
+        let Self::Ident(name) = e else { return None };
+        keys.reverse();
+        Some((name, keys))
+    }
+
+    pub fn empty_map(&self) -> bool {
+        matches!(self,Expr::FnCall{name,args} if name=="Map" && args.is_empty())
+    }
+}
+
+impl Type {
+    pub fn map_parts(&self) -> (Vec<&Type>, &Type) {
+        let mut keys = Vec::new();
+        let mut t = self;
+        while let Self::Map(k, v) = t {
+            keys.push(k.as_ref());
+            t = v;
+        }
+        (keys, t)
+    }
+
+    pub fn is_sequence(&self) -> bool {
+        matches!(self, Self::String | Self::Array(_))
+    }
+
+    pub fn is_map_atom(&self) -> bool {
+        match self {
+            Self::String => true,
+            Self::Array(element) => element.is_map_atom(),
+            _ => self.word_bits().is_some(),
+        }
+    }
+
+    pub fn word_bits(&self) -> Option<u32> {
+        Some(match self {
+            Self::Bool => 1,
+            Self::U8 | Self::I8 => 8,
+            Self::U16 | Self::I16 => 16,
+            Self::U32 | Self::I32 => 32,
+            Self::U64 | Self::I64 | Self::Gas => 64,
+            Self::U128 | Self::I128 => 128,
+            Self::U256 | Self::TxHash | Self::Wallet => 256,
+            Self::Address => 160,
+            _ => return None,
+        })
+    }
 }

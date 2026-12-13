@@ -19,8 +19,14 @@ use std::collections::{HashMap, HashSet};
 use std::convert::TryInto;
 use std::time::Instant;
 use tracing::{info, info_span, warn};
-use z3::ast::{Ast, BV, Bool};
+use z3::ast::{Array, Ast, BV, Bool};
 use z3::{Config, Context, FuncDecl, SatResult, Solver, Sort, Tactic};
+
+mod arrays;
+mod calls;
+mod maps;
+use calls::Calls;
+use maps::{MapValue, Maps};
 
 const SOLVER_BV_WIDTH: u32 = 256;
 pub const DEFAULT_SOLVER_TIMEOUT_MS: u64 = 5000;
@@ -54,8 +60,15 @@ pub struct VerifyResult {
 }
 
 struct BodyEncoding<'ctx> {
+    path: Bool<'ctx>,
+    terminated: bool,
+    wide_return: bool,
+    expects_result: bool,
+    hidden: HashMap<String, BV<'ctx>>,
     modified: HashSet<String>,
     current_vars: HashMap<String, BV<'ctx>>,
+    maps: Maps<'ctx>,
+    outputs: Maps<'ctx>,
     var_types: HashMap<String, Type>,
     signed_vars: HashSet<String>,
     failures: Vec<String>,
@@ -65,14 +78,23 @@ struct BodyEncoding<'ctx> {
 
 impl<'ctx> BodyEncoding<'ctx> {
     fn new(
+        ctx: &'ctx Context,
+        expects_result: bool,
         current_vars: HashMap<String, BV<'ctx>>,
         var_types: HashMap<String, Type>,
         signed_vars: HashSet<String>,
         struct_sizes: HashMap<String, usize>,
     ) -> Self {
         Self {
+            path: Bool::from_bool(ctx, true),
+            expects_result,
+            terminated: false,
+            wide_return: false,
+            hidden: HashMap::new(),
             modified: HashSet::new(),
             current_vars,
+            maps: HashMap::new(),
+            outputs: HashMap::new(),
             var_types,
             signed_vars,
             failures: Vec::new(),
@@ -83,28 +105,64 @@ impl<'ctx> BodyEncoding<'ctx> {
 
     fn fresh_bv(&mut self, ctx: &'ctx Context, prefix: &str) -> BV<'ctx> {
         self.fresh_counter += 1;
-        BV::new_const(
-            ctx,
-            format!("{}_{}", prefix, self.fresh_counter).as_str(),
-            SOLVER_BV_WIDTH,
-        )
+        // Independent specification calls have distinct frames, even if
+        // their local counters and names coincide with those of the body.
+        BV::fresh_const(ctx, prefix, SOLVER_BV_WIDTH)
     }
 
     fn branch_from(&self, current_vars: HashMap<String, BV<'ctx>>) -> Self {
         Self {
+            path: self.path.clone(),
+            expects_result: self.expects_result,
+            terminated: false,
+            hidden: self.hidden.clone(),
             modified: HashSet::new(),
             current_vars,
+            wide_return: self.wide_return,
+            maps: self.maps.clone(),
+            outputs: self.outputs.clone(),
             var_types: self.var_types.clone(),
             signed_vars: self.signed_vars.clone(),
-            failures: self.failures.clone(),
+            failures: Vec::new(),
             fresh_counter: self.fresh_counter,
             struct_sizes: self.struct_sizes.clone(),
         }
     }
 
-    fn absorb_branch(&mut self, branch: BodyEncoding<'ctx>) {
-        self.fresh_counter = self.fresh_counter.max(branch.fresh_counter);
-        self.failures.extend(branch.failures);
+    fn bind_local(&mut self, name: &str, value: BV<'ctx>) {
+        if let Some(outer) = self.current_vars.insert(name.to_string(), value) {
+            self.hidden.entry(name.to_string()).or_insert(outer);
+        }
+    }
+
+    // Only the active path constrains its outputs. A returned path never participates
+    // in the merge of the states that can reach the next statement.
+    fn finish(
+        &mut self,
+        solver: &Solver<'ctx>,
+        post: &HashMap<String, BV<'ctx>>,
+        result: Option<BV<'ctx>>,
+    ) {
+        for (name, output) in &self.outputs {
+            solver.assert(&self.path.implies(&output.data._eq(&self.maps[name].data)));
+        }
+        let mut names: Vec<_> = post.keys().collect();
+        names.sort();
+        for name in names {
+            let value = if name == "result" && self.expects_result {
+                result.as_ref()
+            } else {
+                self.hidden
+                    .get(name)
+                    .or_else(|| self.current_vars.get(name))
+            };
+            if let Some(value) = value {
+                solver.assert(&self.path.implies(&post[name]._eq(value)));
+            } else {
+                self.failures.push(format!("Missing value for '{name}' on a function exit. A non-unit function must return a value on every path"));
+            }
+        }
+        self.terminated = true;
     }
 }
 
@@ -138,14 +196,16 @@ pub fn verify_program_with_options(
                     .iter()
                     .filter(|f| !f.invariants.is_empty() || !c.invariants.is_empty())
                 {
-                    results.push(verify_function(
+                    let mut result = verify_function(
                         f,
                         type_env,
                         &c.state_vars,
                         &c.invariants,
                         options,
                         &struct_sizes,
-                    ));
+                    );
+                    result.fn_name = format!("{}::{}", c.name, f.name);
+                    results.push(result);
                 }
             }
             _ => {}
@@ -156,7 +216,7 @@ pub fn verify_program_with_options(
 
 fn verify_function(
     func: &FnDef,
-    _type_env: &TypeEnv,
+    type_env: &TypeEnv,
     state_vars: &[StateVar],
     contract_invariants: &[Invariant],
     options: VerifyOptions,
@@ -191,7 +251,9 @@ fn verify_function(
             span: inv.span,
         })
         .collect();
-    simplified_func.body = simplify_block(&simplified_func.body, &constants);
+    // An entry constraint does not describe a mutable binding at a later return.
+    // Keep references in the body so SSA can resolve the current value and sign.
+    simplified_func.body = simplify_block(&simplified_func.body, &HashMap::new());
 
     // Simplify contract invariants
     let simplified_contract_invariants: Vec<Invariant> = contract_invariants
@@ -213,8 +275,10 @@ fn verify_function(
     // Singularity [1/4]: Tensor-SMT Bypass Hook
     let _ = crate::singularity::TensorSMTEngine::default().guide_smt_search("verify_function_ctx");
 
-    // Tactic 'smt' configured to optimize and handle general solver operations robustly
-    let tactic = Tactic::new(&ctx, "smt");
+    // Eliminate SSA equalities before solving wide bit-vector formulas.
+    let tactic = Tactic::new(&ctx, "simplify")
+        .and_then(&Tactic::new(&ctx, "solve-eqs"))
+        .and_then(&Tactic::new(&ctx, "smt"));
     let solver = tactic.solver();
 
     // Singularity [4/4]: Inyectar topología de Mempool en la verificación matemática
@@ -226,6 +290,10 @@ fn verify_function(
     let mut param_types: HashMap<String, Type> = HashMap::new();
 
     for param in &func.params {
+        if matches!(&param.ty, Type::Map(_, _)) {
+            param_types.insert(param.name.clone(), param.ty.clone());
+            continue;
+        }
         let pre = BV::new_const(&ctx, param.name.as_str(), SOLVER_BV_WIDTH);
         let post = BV::new_const(
             &ctx,
@@ -246,6 +314,10 @@ fn verify_function(
 
     // Populate state variables
     for var in state_vars {
+        if matches!(&var.ty, Type::Map(_, _)) {
+            param_types.insert(var.name.clone(), var.ty.clone());
+            continue;
+        }
         let pre = BV::new_const(&ctx, var.name.as_str(), SOLVER_BV_WIDTH);
         let post = BV::new_const(&ctx, format!("{}_post", var.name).as_str(), SOLVER_BV_WIDTH);
         pre_vars.insert(var.name.clone(), pre);
@@ -258,6 +330,10 @@ fn verify_function(
             pre_vars.insert(offset_name.clone(), offset_pre);
             param_types.insert(offset_name, Type::U64);
         }
+    }
+
+    if let Err(reason) = calls::bind_constants(&ctx, type_env, &mut pre_vars, &mut param_types) {
+        return unverified_result(func, 0, 0, start, &reason);
     }
 
     // Register function return value in post_vars if it returns a non-unit type
@@ -281,8 +357,26 @@ fn verify_function(
         }
     }
     inject_type_constraints(&ctx, &solver, &pre_vars, &post_vars, &local_constraints);
-    let signed_vars = signed_vars_from_constraints(&local_constraints);
+    let mut signed_vars = signed_vars_from_constraints(&local_constraints);
+    signed_vars.extend(
+        param_types
+            .iter()
+            .filter(|(_, ty)| type_is_signed(ty))
+            .map(|(name, _)| name.clone()),
+    );
 
+    let pre_maps = match maps::initial(&ctx, &param_types) {
+        Ok(maps) => maps,
+        Err(reason) => return unverified_result(func, 0, 0, start, &reason),
+    };
+    let post_maps = maps::initial(&ctx, &param_types).expect("same map types as pre-state");
+    for (name, m) in &pre_maps {
+        if type_is_signed(m.ty.map_parts().1) {
+            signed_vars.insert(name.clone());
+        }
+    }
+    let expanded = std::cell::Cell::new(0);
+    let mut calls = Calls::new(type_env, struct_sizes, &expanded);
     // Classify invariants: preconditions vs postconditions
     let mut preconditions = Vec::new();
     let mut postconditions = Vec::new();
@@ -303,7 +397,15 @@ fn verify_function(
     // These are the Frontera Determinista: facts about the external environment
     // that the verifier accepts without proof (e.g., chain state, oracle prices)
     for assumption in &func.assumes {
-        match invariant_to_z3(&ctx, &assumption.expr, &pre_vars, &post_vars, &signed_vars) {
+        match invariant_to_z3(
+            &ctx,
+            arrays::Bindings::new(&solver, &param_types, &calls),
+            &assumption.expr,
+            &pre_vars,
+            &post_vars,
+            &signed_vars,
+            (&pre_maps, &post_maps),
+        ) {
             Some(z3_assume) => solver.assert(&z3_assume),
             None => {
                 return unverified_result(
@@ -319,7 +421,15 @@ fn verify_function(
 
     // Step 1: Assert preconditions (function-level)
     for pre in &preconditions {
-        match invariant_to_z3(&ctx, &pre.expr, &pre_vars, &post_vars, &signed_vars) {
+        match invariant_to_z3(
+            &ctx,
+            arrays::Bindings::new(&solver, &param_types, &calls),
+            &pre.expr,
+            &pre_vars,
+            &post_vars,
+            &signed_vars,
+            (&pre_maps, &post_maps),
+        ) {
             Some(z3_pre) => solver.assert(&z3_pre),
             None => {
                 return unverified_result(
@@ -336,7 +446,15 @@ fn verify_function(
     // Step 1b: Assert contract invariants hold in pre-state
     // (we assume the contract was in a valid state before this call)
     for inv in &contract_pre_invs {
-        match invariant_to_z3(&ctx, &inv.expr, &pre_vars, &pre_vars, &signed_vars) {
+        match invariant_to_z3(
+            &ctx,
+            arrays::Bindings::new(&solver, &param_types, &calls),
+            &inv.expr,
+            &pre_vars,
+            &pre_vars,
+            &signed_vars,
+            (&pre_maps, &pre_maps),
+        ) {
             Some(z3_inv) => solver.assert(&z3_inv),
             None => {
                 return unverified_result(
@@ -350,8 +468,8 @@ fn verify_function(
         }
     }
 
-    let pre_state_unsat = match solver.check() {
-        SatResult::Sat => false,
+    let entry_model = match solver.check() {
+        SatResult::Sat => solver.get_model(),
         SatResult::Unsat => {
             return unverified_result(
                 func,
@@ -376,58 +494,71 @@ fn verify_function(
     let body_encoding = encode_body_effects(
         &ctx,
         &solver,
-        &func.body,
+        func,
         &pre_vars,
         &post_vars,
         &param_types,
         &signed_vars,
-        struct_sizes.clone(),
+        &mut calls,
+        &pre_maps,
+        &post_maps,
     );
 
-    // Step 3: Frame rule — unmodified vars keep pre-state
-    let mut pre_names: Vec<&String> = pre_vars.keys().collect();
-    pre_names.sort();
-    for name in pre_names {
-        if !body_encoding.modified.contains(name) {
-            if let (Some(pre), Some(post)) = (pre_vars.get(name), post_vars.get(name)) {
-                solver.assert(&post._eq(pre));
-            }
-        }
-    }
-
+    // Each exit has already bound the result and the frame of unchanged variables.
     // Define verification state
     let mut all_verified = true;
     let mut counterexample = None;
     let mut global_invariants_checked = 0;
     let mut proof_obligations = Vec::new();
 
-    if !pre_state_unsat && !body_encoding.failures.is_empty() {
-        all_verified = false;
-        counterexample = Some(format!(
-            "Body encoding failed:\n{}",
-            body_encoding.failures.join("\n")
-        ));
+    // Do not report a postcondition counterexample built from unconstrained
+    // outputs when the body itself (including a call obligation) could not be encoded.
+    if !body_encoding.failures.is_empty() {
+        return unverified_result(
+            func,
+            preconditions.len(),
+            postconditions.len() + contract_invariants.len(),
+            start,
+            &format!(
+                "Body encoding failed:\n{}",
+                body_encoding.failures.join("\n")
+            ),
+        );
     }
 
-    if !pre_state_unsat {
-        match solver.check() {
-            SatResult::Sat => {}
-            SatResult::Unsat => {
-                all_verified = false;
-                if counterexample.is_none() {
-                    counterexample = Some(
-                        "Body/type constraints are inconsistent for a satisfiable pre-state"
-                            .to_string(),
-                    );
-                }
+    // Consistency is existential. Try the already established entry model
+    // before repeating a symbolic search through the body's arithmetic.
+    // These equalities must never constrain any proof obligation.
+    let consistent = entry_model.is_some_and(|model| {
+        solver.push();
+        let mut names: Vec<_> = pre_vars.keys().collect();
+        names.sort();
+        for name in names {
+            let var = &pre_vars[name];
+            if let Some(value) = model.eval(var, true) {
+                solver.assert(&var._eq(&value));
             }
-            SatResult::Unknown => {
-                all_verified = false;
-                if counterexample.is_none() {
-                    counterexample =
-                        Some("Body/type constraint consistency is undecidable".to_string());
-                }
-            }
+        }
+        let witnessed = solver.check() == SatResult::Sat;
+        solver.pop(1);
+        witnessed
+    });
+    let body_status = if consistent {
+        SatResult::Sat
+    } else {
+        solver.check()
+    };
+    match body_status {
+        SatResult::Sat => {}
+        SatResult::Unsat => {
+            all_verified = false;
+            counterexample = Some(
+                "Body/type constraints are inconsistent for a satisfiable pre-state".to_string(),
+            );
+        }
+        SatResult::Unknown => {
+            all_verified = false;
+            counterexample = Some("Body/type constraint consistency is undecidable".to_string());
         }
     }
 
@@ -562,7 +693,15 @@ fn verify_function(
 
     for (i, post_inv) in postconditions.iter().enumerate() {
         solver.push();
-        match invariant_to_z3(&ctx, &post_inv.expr, &pre_vars, &post_vars, &signed_vars) {
+        match invariant_to_z3(
+            &ctx,
+            arrays::Bindings::new(&solver, &param_types, &calls),
+            &post_inv.expr,
+            &pre_vars,
+            &post_vars,
+            &signed_vars,
+            (&pre_maps, &post_maps),
+        ) {
             Some(z3_post) => {
                 proof_obligations.push(format!("postcondition:{}:{:?}", i + 1, post_inv.expr));
                 solver.assert(&z3_post.not());
@@ -602,10 +741,12 @@ fn verify_function(
         // because we're checking the state AFTER the function executes
         match invariant_to_z3(
             &ctx,
+            arrays::Bindings::new(&solver, &param_types, &calls),
             &contract_inv.expr,
             &post_vars,
             &post_vars,
             &signed_vars,
+            (&post_maps, &post_maps),
         ) {
             Some(z3_inv) => {
                 proof_obligations.push(format!(
@@ -759,8 +900,8 @@ fn invariant_uses_post(inv: &InvariantExpr) -> bool {
             invariant_uses_post(a) || invariant_uses_post(b)
         }
         InvariantExpr::Not(a) => invariant_uses_post(a),
-        InvariantExpr::Forall { body, .. } | InvariantExpr::Exists { body, .. } => {
-            invariant_uses_post(body)
+        InvariantExpr::Forall { domain, body, .. } | InvariantExpr::Exists { domain, body, .. } => {
+            inv_term_uses_post(domain) || invariant_uses_post(body)
         }
         InvariantExpr::True => false,
     }
@@ -770,7 +911,11 @@ fn inv_term_uses_post(term: &InvTerm) -> bool {
     match term {
         InvTerm::Var { is_post, .. } | InvTerm::FieldAccess { is_post, .. } => *is_post,
         InvTerm::BinOp { left, right, .. } => inv_term_uses_post(left) || inv_term_uses_post(right),
+        InvTerm::Index {
+            is_post, indices, ..
+        } => *is_post || indices.iter().any(inv_term_uses_post),
         InvTerm::FnCall { args, .. } => args.iter().any(inv_term_uses_post),
+        InvTerm::Sequence(e) => arrays::uses_post(e),
         InvTerm::Literal(_) | InvTerm::BigLiteral(_) => false,
     }
 }
@@ -814,6 +959,9 @@ fn type_constraints_for_binding(name: &str, ty: &Type) -> Vec<TypeConstraint> {
         Type::U128 => {
             push_nonnegative_constraint(&mut constraints, name);
             push_upper_constraint(&mut constraints, name, 128);
+        }
+        Type::Address | Type::Bool => {
+            push_upper_constraint(&mut constraints, name, ty.word_bits().unwrap())
         }
         Type::U256 | Type::Wallet | Type::TxHash => {
             push_nonnegative_constraint(&mut constraints, name);
@@ -915,6 +1063,9 @@ fn infer_expr_type_for_verifier(expr: &Expr, var_types: &HashMap<String, Type>) 
         }
         Expr::BigIntLit(_) | Expr::HexLit(_) => Some(Type::U256),
         Expr::BoolLit(_) => Some(Type::Bool),
+        Expr::ArrayLit(xs) => crate::core::typechecker::array_type(xs, &|e| {
+            infer_expr_type_for_verifier(e, var_types)
+        }),
         Expr::StringLit(_) => Some(Type::String),
         Expr::AddressLit(_) => Some(Type::Address),
         Expr::Ident(name) => var_types.get(name).cloned(),
@@ -965,34 +1116,30 @@ fn infer_expr_type_for_verifier(expr: &Expr, var_types: &HashMap<String, Type>) 
 fn encode_body_effects<'ctx>(
     ctx: &'ctx Context,
     solver: &Solver<'ctx>,
-    body: &Block,
+    func: &FnDef,
     pre_vars: &HashMap<String, BV<'ctx>>,
     post_vars: &HashMap<String, BV<'ctx>>,
     param_types: &HashMap<String, Type>,
     signed_vars: &HashSet<String>,
-    struct_sizes: HashMap<String, usize>,
+    calls: &mut Calls<'_>,
+    pre_maps: &Maps<'ctx>,
+    post_maps: &Maps<'ctx>,
 ) -> BodyEncoding<'ctx> {
     let mut encoding = BodyEncoding::new(
+        ctx,
+        !matches!(func.return_type, None | Some(Type::Unit)),
         pre_vars.clone(),
         param_types.clone(),
         signed_vars.clone(),
-        struct_sizes,
+        calls.struct_sizes.clone(),
     );
-    encode_block(ctx, solver, body, &mut encoding);
-
-    // Final step: connect the last SSA value of each modified variable to post_var.
-    // This must happen once at the top level; recursive if/loop encoding must never
-    // assert branch-local effects directly against post-state variables.
-    let mut modified_names: Vec<&String> = encoding.modified.iter().collect();
-    modified_names.sort();
-    for name in modified_names {
-        if let (Some(final_val), Some(post_var)) =
-            (encoding.current_vars.get(name), post_vars.get(name))
-        {
-            solver.assert(&post_var._eq(final_val));
-        }
+    encoding.wide_return = func.return_type == Some(Type::U256);
+    encoding.maps = pre_maps.clone();
+    encoding.outputs = post_maps.clone();
+    encode_block(ctx, solver, &func.body, &mut encoding, post_vars, calls);
+    if !encoding.terminated && encoding.failures.is_empty() {
+        encoding.finish(solver, post_vars, None);
     }
-
     encoding
 }
 
@@ -1001,12 +1148,94 @@ fn encode_block<'ctx>(
     solver: &Solver<'ctx>,
     body: &Block,
     encoding: &mut BodyEncoding<'ctx>,
+    post_vars: &HashMap<String, BV<'ctx>>,
+    calls: &mut Calls<'_>,
 ) {
     for stmt in &body.stmts {
+        if let Stmt::Let {
+            name,
+            ty: Some(ty @ Type::Map(_, _)),
+            value,
+            ..
+        } = stmt
+        {
+            if !value.empty_map() {
+                encoding.failures.push("Expected Map()".into());
+                return;
+            }
+            match MapValue::new(ctx, ty, true) {
+                Ok(map) => {
+                    encoding.maps.insert(name.clone(), map);
+                    encoding.var_types.insert(name.clone(), ty.clone());
+                }
+                Err(e) => {
+                    encoding.failures.push(e);
+                    return;
+                }
+            }
+            continue;
+        }
+        let mut lowered;
+        let stmt = match stmt {
+            Stmt::Return(Some(e))
+            | Stmt::Expr(e)
+            | Stmt::Let { value: e, .. }
+            | Stmt::Ghost { value: e, .. }
+            | Stmt::Assign { value: e, .. }
+            | Stmt::If { condition: e, .. }
+            | Stmt::Assert { condition: e, .. }
+                if needs_lowering(e) =>
+            {
+                lowered = stmt.clone();
+                let expr = match &mut lowered {
+                    Stmt::Return(Some(e))
+                    | Stmt::Expr(e)
+                    | Stmt::Let { value: e, .. }
+                    | Stmt::Ghost { value: e, .. }
+                    | Stmt::Assign { value: e, .. }
+                    | Stmt::If { condition: e, .. }
+                    | Stmt::Assert { condition: e, .. } => e,
+                    _ => unreachable!(),
+                };
+                if let Err(reason) = calls.lower(ctx, solver, expr, encoding) {
+                    encoding.failures.push(reason);
+                    return;
+                }
+                &lowered
+            }
+            _ => stmt,
+        };
         match stmt {
+            Stmt::Assign {
+                target: LValue::Index { object, indices },
+                op,
+                value,
+            } => {
+                if let Err(e) =
+                    maps::write(ctx, solver, encoding, calls, object, indices, op, value)
+                {
+                    encoding.failures.push(e);
+                    return;
+                }
+            }
             Stmt::Assign { target, op, value } => {
                 if let LValue::Ident(name) = target {
                     if let Some(current) = encoding.current_vars.get(name).cloned() {
+                        if matches!(op, AssignOp::DivAssign | AssignOp::ModAssign)
+                            && encoding.var_types.get(name) == Some(&Type::U256)
+                        {
+                            if let Some(v) = expr_to_z3(
+                                ctx,
+                                value,
+                                &encoding.current_vars,
+                                &encoding.signed_vars,
+                            ) {
+                                if let Err(e) = maps::nonzero(ctx, solver, &encoding.path, &v) {
+                                    encoding.failures.push(e);
+                                    return;
+                                }
+                            }
+                        }
                         let target_is_signed = encoding.signed_vars.contains(name);
                         // Evaluate the RHS using current variable values (not pre!)
                         let encoded = match op {
@@ -1050,6 +1279,19 @@ fn encode_block<'ctx>(
                                     current.bvsdiv(&v)
                                 } else {
                                     current.bvudiv(&v)
+                                }
+                            }),
+                            AssignOp::ModAssign => expr_to_z3(
+                                ctx,
+                                value,
+                                &encoding.current_vars,
+                                &encoding.signed_vars,
+                            )
+                            .map(|v| {
+                                if target_is_signed {
+                                    current.bvsrem(&v)
+                                } else {
+                                    current.bvurem(&v)
                                 }
                             }),
                             AssignOp::BitAndAssign => expr_to_z3(
@@ -1128,6 +1370,12 @@ fn encode_block<'ctx>(
             Stmt::Let {
                 name, ty, value, ..
             } => {
+                if encoding.maps.contains_key(name) {
+                    encoding
+                        .failures
+                        .push(format!("Cannot shadow map '{name}'"));
+                    return;
+                }
                 if let Some(Type::Arena(capacity)) = ty {
                     let offset_name = format!("{}_offset", name);
                     let offset_val = BV::from_i64(ctx, 0, SOLVER_BV_WIDTH);
@@ -1136,18 +1384,16 @@ fn encode_block<'ctx>(
                         .var_types
                         .insert(name.clone(), Type::Arena(*capacity));
 
-                    let local_var =
-                        BV::new_const(ctx, format!("local_{}", name).as_str(), SOLVER_BV_WIDTH);
+                    let local_var = encoding.fresh_bv(ctx, &format!("local_{}", name));
                     solver.assert(&local_var._eq(&BV::from_i64(ctx, 0, SOLVER_BV_WIDTH)));
-                    encoding.current_vars.insert(name.clone(), local_var);
+                    encoding.bind_local(name, local_var);
                 } else if let Some(z3_val) =
                     expr_to_z3(ctx, value, &encoding.current_vars, &encoding.signed_vars)
                 {
                     process_alloc_side_effects(value, ctx, solver, encoding);
 
-                    let local_var =
-                        BV::new_const(ctx, format!("local_{}", name).as_str(), SOLVER_BV_WIDTH);
-                    solver.assert(&local_var._eq(&z3_val));
+                    let local_var = encoding.fresh_bv(ctx, &format!("local_{}", name));
+                    solver.assert(&encoding.path.implies(&local_var._eq(&z3_val)));
                     if let Some(binding_ty) = ty
                         .clone()
                         .or_else(|| infer_expr_type_for_verifier(value, &encoding.var_types))
@@ -1164,7 +1410,7 @@ fn encode_block<'ctx>(
                         encoding.var_types.insert(name.clone(), binding_ty);
                     }
 
-                    encoding.current_vars.insert(name.clone(), local_var);
+                    encoding.bind_local(name, local_var);
                 } else {
                     encoding
                         .failures
@@ -1177,25 +1423,20 @@ fn encode_block<'ctx>(
                 body,
             } => {
                 process_alloc_side_effects(condition, ctx, solver, encoding);
-                // Inductive loop verification:
-                // 1. Havoc all variables modified in the loop body
-                //    (replace with fresh unconstrained Z3 vars)
-                // 2. Assume the loop invariant holds (inductive hypothesis)
-                // 3. Assert ¬condition (loop has exited)
-                // 4. The function's postconditions verify the desired property
-
-                let loop_modified = collect_modified_vars(body);
-
                 // Prove loop invariants are true before entering the loop.
                 for (i, inv) in invariants.iter().enumerate() {
                     match invariant_to_z3_with_current(
                         ctx,
+                        arrays::Bindings::new(solver, &encoding.var_types, calls)
+                            .guarded(&encoding.path),
                         &inv.expr,
                         &encoding.current_vars,
                         &encoding.signed_vars,
+                        &encoding.maps,
                     ) {
                         Some(z3_inv) => {
                             solver.push();
+                            solver.assert(&encoding.path);
                             solver.assert(&z3_inv.not());
                             match solver.check() {
                                 SatResult::Unsat => {}
@@ -1217,49 +1458,86 @@ fn encode_block<'ctx>(
                     }
                 }
 
-                if !invariants.is_empty() {
-                    let loop_entry_vars = encoding.current_vars.clone();
-                    let mut preservation_encoding = encoding.branch_from(loop_entry_vars.clone());
-
-                    solver.push();
-                    for inv in invariants {
-                        if let Some(z3_inv) = invariant_to_z3_with_current(
+                // The loop may have run any number of times before this head.
+                let mut writes = collect_modified_vars(body);
+                maps::collect_call_writes(body, calls, &mut writes);
+                for name in writes {
+                    if let Some(map) = encoding.maps.get_mut(&name) {
+                        *map = MapValue::new(ctx, &map.ty, false).expect("validated map type");
+                    }
+                }
+                // Pick an arbitrary loop head, including the zero-iteration case.
+                // A head can lead to normal exit, a function return or a back edge.
+                let mut modified: Vec<_> = collect_modified_vars(body)
+                    .into_iter()
+                    .filter(|name| encoding.current_vars.contains_key(name))
+                    .collect();
+                modified.sort();
+                for name in modified {
+                    let head = encoding.fresh_bv(ctx, &format!("{}_loop_head", name));
+                    if let Some(ty) = encoding.var_types.get(&name) {
+                        inject_constraints_for_var(
                             ctx,
-                            &inv.expr,
-                            &loop_entry_vars,
-                            &encoding.signed_vars,
-                        ) {
-                            solver.assert(&z3_inv);
-                        }
+                            solver,
+                            &head,
+                            &type_constraints_for_binding(&name, ty),
+                        );
                     }
-
-                    match condition_to_z3(ctx, condition, &loop_entry_vars, &encoding.signed_vars) {
-                        Some(loop_cond) => solver.assert(&loop_cond),
-                        None => encoding
-                            .failures
-                            .push("Loop condition could not be encoded safely".to_string()),
+                    encoding.current_vars.insert(name.clone(), head);
+                    encoding.modified.insert(name);
+                }
+                for inv in invariants {
+                    if let Some(cond) = invariant_to_z3_with_current(
+                        ctx,
+                        arrays::Bindings::new(solver, &encoding.var_types, calls)
+                            .guarded(&encoding.path),
+                        &inv.expr,
+                        &encoding.current_vars,
+                        &encoding.signed_vars,
+                        &encoding.maps,
+                    ) {
+                        solver.assert(&encoding.path.implies(&cond));
                     }
+                }
+                let mut head_condition = condition.clone();
+                if let Err(reason) = calls.lower(ctx, solver, &mut head_condition, encoding) {
+                    encoding.failures.push(reason);
+                    return;
+                }
+                let Some(guard) = condition_to_z3(
+                    ctx,
+                    &head_condition,
+                    &encoding.current_vars,
+                    &encoding.signed_vars,
+                ) else {
+                    encoding
+                        .failures
+                        .push("Loop condition could not be encoded safely".into());
+                    return;
+                };
+                let mut iteration = encoding.branch_from(encoding.current_vars.clone());
+                iteration.path = Bool::and(ctx, &[&encoding.path, &guard]);
+                encode_block(ctx, solver, body, &mut iteration, post_vars, calls);
+                encoding.fresh_counter = iteration.fresh_counter;
+                encoding.failures.append(&mut iteration.failures);
 
-                    encode_block(ctx, solver, body, &mut preservation_encoding);
-                    encoding.fresh_counter = encoding
-                        .fresh_counter
-                        .max(preservation_encoding.fresh_counter);
-                    for failure in &preservation_encoding.failures {
-                        encoding
-                            .failures
-                            .push(format!("Loop body preservation failed: {}", failure));
-                    }
-
+                if !iteration.terminated {
+                    // Only continuing paths have to re-establish the invariant.
+                    // Returns already constrain the function outputs under their guard.
                     for (i, inv) in invariants.iter().enumerate() {
                         match invariant_to_z3_with_current(
                             ctx,
+                            arrays::Bindings::new(solver, &iteration.var_types, calls)
+                                .guarded(&iteration.path),
                             &inv.expr,
-                            &preservation_encoding.current_vars,
+                            &iteration.current_vars,
                             &encoding.signed_vars,
+                            &iteration.maps,
                         ) {
-                            Some(z3_inv) => {
+                            Some(cond) => {
                                 solver.push();
-                                solver.assert(&z3_inv.not());
+                                solver.assert(&iteration.path);
+                                solver.assert(&cond.not());
                                 match solver.check() {
                                     SatResult::Unsat => {}
                                     SatResult::Sat => encoding.failures.push(format!(
@@ -1279,152 +1557,94 @@ fn encode_block<'ctx>(
                             )),
                         }
                     }
-                    solver.pop(1);
+                    // A back edge is not a function exit. The arbitrary head above
+                    // already covers the next iteration, so exclude it from the exits.
+                    solver.assert(&iteration.path.not());
                 }
-
-                // Conservative loop summary. We do not assume user-provided loop invariants
-                // unless they were established and preserved above; variables not described by
-                // invariants remain unconstrained at loop exit.
-                // Havoc: create fresh Z3 vars for all loop-modified variables
-                let mut loop_modified_names: Vec<&String> = loop_modified.iter().collect();
-                loop_modified_names.sort();
-                for var_name in loop_modified_names {
-                    let havoc_name = format!("{}_loop_exit", var_name);
-                    let havoc_var = BV::new_const(ctx, havoc_name.as_str(), SOLVER_BV_WIDTH);
-                    encoding.current_vars.insert(var_name.clone(), havoc_var);
-                    encoding.modified.insert(var_name.clone());
-                }
-
-                // Assert ¬condition: the loop has exited
-                // Encode the loop condition as a Z3 Bool and negate it
-                if let Some(exit_cond) = condition_to_z3(
-                    ctx,
-                    condition,
-                    &encoding.current_vars,
-                    &encoding.signed_vars,
-                ) {
-                    solver.assert(&exit_cond.not());
-                } else {
-                    encoding
-                        .failures
-                        .push("Loop condition could not be encoded safely".to_string());
-                }
-
-                for inv in invariants {
-                    if let Some(z3_inv) = invariant_to_z3_with_current(
-                        ctx,
-                        &inv.expr,
-                        &encoding.current_vars,
-                        &encoding.signed_vars,
-                    ) {
-                        solver.assert(&z3_inv);
-                    }
-                }
+                encoding.path = Bool::and(ctx, &[&encoding.path, &guard.not()]);
             }
             Stmt::If {
                 condition,
                 then_block,
                 else_block,
             } => {
-                let cond_z3_opt = condition_to_z3(
+                let Some(cond) = condition_to_z3(
                     ctx,
                     condition,
                     &encoding.current_vars,
                     &encoding.signed_vars,
-                );
-                process_alloc_side_effects(condition, ctx, solver, encoding);
-                if let Some(cond_z3) = cond_z3_opt {
-                    let saved_current = encoding.current_vars.clone();
-
-                    // If the condition is statically true/false, only encode the reachable branch.
-                    if let Expr::BoolLit(take_then) = condition {
-                        let selected = if *take_then {
-                            Some(then_block)
-                        } else {
-                            else_block.as_ref()
-                        };
-
-                        if let Some(block) = selected {
-                            let mut selected_encoding = encoding.branch_from(saved_current.clone());
-                            encode_block(ctx, solver, block, &mut selected_encoding);
-                            let selected_modified = selected_encoding.modified.clone();
-                            let selected_current = selected_encoding.current_vars.clone();
-                            encoding.absorb_branch(selected_encoding);
-
-                            if encoding.failures.is_empty() {
-                                encoding.current_vars = saved_current;
-                                let mut selected_modified_names: Vec<String> =
-                                    selected_modified.into_iter().collect();
-                                selected_modified_names.sort();
-                                for var_name in selected_modified_names {
-                                    if let Some(value) = selected_current.get(&var_name) {
-                                        encoding
-                                            .current_vars
-                                            .insert(var_name.clone(), value.clone());
-                                        encoding.modified.insert(var_name);
-                                    }
-                                }
-                            }
-                        }
-                        continue;
-                    }
-
-                    // 1. Encode 'then' branch
-                    let mut then_encoding = encoding.branch_from(saved_current.clone());
-                    encode_block(ctx, solver, then_block, &mut then_encoding);
-                    let then_modified = then_encoding.modified.clone();
-                    let then_current = then_encoding.current_vars.clone();
-
-                    // 2. Encode 'else' branch
-                    let mut else_encoding = encoding.branch_from(saved_current.clone());
-                    else_encoding.fresh_counter = then_encoding.fresh_counter;
-                    if let Some(eb) = else_block {
-                        encode_block(ctx, solver, eb, &mut else_encoding);
-                    }
-                    let else_modified = else_encoding.modified.clone();
-                    let else_current = else_encoding.current_vars.clone();
-
-                    encoding.absorb_branch(then_encoding);
-                    encoding.absorb_branch(else_encoding);
-
-                    if !encoding.failures.is_empty() {
-                        encoding.current_vars = saved_current;
-                        continue;
-                    }
-
-                    // 3. Merge branches using ITE
-                    let mut all_modified: Vec<String> =
-                        then_modified.union(&else_modified).cloned().collect();
-                    all_modified.sort();
-                    encoding.current_vars = saved_current.clone(); // Start merge from baseline
-
-                    for var_name in all_modified {
-                        let val_then = then_current.get(&var_name).cloned().unwrap_or_else(|| {
-                            saved_current
-                                .get(&var_name)
-                                .cloned()
-                                .expect("SSA merge: variable must exist in baseline environment")
-                        });
-                        let val_else = else_current.get(&var_name).cloned().unwrap_or_else(|| {
-                            saved_current
-                                .get(&var_name)
-                                .cloned()
-                                .expect("SSA merge: variable must exist in baseline environment")
-                        });
-
-                        let merge_var = encoding.fresh_bv(ctx, &format!("{}_ssa_if", var_name));
-
-                        // merge_var = cond ? val_then : val_else
-                        solver.assert(&merge_var._eq(&cond_z3.ite(&val_then, &val_else)));
-
-                        encoding.current_vars.insert(var_name.clone(), merge_var);
-                        encoding.modified.insert(var_name.clone());
-                    }
-                } else {
+                ) else {
                     encoding
                         .failures
-                        .push("If condition could not be encoded safely".to_string());
+                        .push("If condition could not be encoded safely".into());
+                    return;
+                };
+                process_alloc_side_effects(condition, ctx, solver, encoding);
+                let mut yes = encoding.branch_from(encoding.current_vars.clone());
+                let mut no = encoding.branch_from(encoding.current_vars.clone());
+                yes.path = Bool::and(ctx, &[&encoding.path, &cond]);
+                no.path = Bool::and(ctx, &[&encoding.path, &cond.not()]);
+                if matches!(condition, Expr::BoolLit(false)) {
+                    yes.terminated = true;
+                } else {
+                    encode_block(ctx, solver, then_block, &mut yes, post_vars, calls);
                 }
+                no.fresh_counter = yes.fresh_counter;
+                if matches!(condition, Expr::BoolLit(true)) {
+                    no.terminated = true;
+                } else if let Some(block) = else_block {
+                    encode_block(ctx, solver, block, &mut no, post_vars, calls);
+                }
+                encoding.fresh_counter = no.fresh_counter;
+                encoding.failures.append(&mut yes.failures);
+                encoding.failures.append(&mut no.failures);
+                if yes.terminated && no.terminated {
+                    encoding.terminated = true;
+                    return;
+                }
+
+                for (name, map) in &mut encoding.maps {
+                    map.data = if yes.terminated {
+                        no.maps[name].data.clone()
+                    } else if no.terminated {
+                        yes.maps[name].data.clone()
+                    } else {
+                        cond.ite(&yes.maps[name].data, &no.maps[name].data)
+                    };
+                }
+                // A name declared only in a child block is out of scope at the join.
+                let mut names: Vec<_> = yes
+                    .modified
+                    .union(&no.modified)
+                    .filter(|name| encoding.current_vars.contains_key(*name))
+                    .collect();
+                names.sort();
+                for name in names {
+                    let at_join = |arm: &BodyEncoding<'ctx>| {
+                        if !encoding.hidden.contains_key(name) {
+                            if let Some(outer) = arm.hidden.get(name) {
+                                return outer.clone();
+                            }
+                        }
+                        arm.current_vars[name].clone()
+                    };
+                    let value = if yes.terminated {
+                        at_join(&no)
+                    } else if no.terminated {
+                        at_join(&yes)
+                    } else {
+                        cond.ite(&at_join(&yes), &at_join(&no))
+                    };
+                    encoding.current_vars.insert(name.clone(), value);
+                    encoding.modified.insert(name.clone());
+                }
+                encoding.path = if yes.terminated {
+                    no.path
+                } else if no.terminated {
+                    yes.path
+                } else {
+                    Bool::or(ctx, &[&yes.path, &no.path])
+                };
             }
             Stmt::Ghost {
                 name, ty, value, ..
@@ -1435,9 +1655,8 @@ fn encode_block<'ctx>(
                 if let Some(z3_val) =
                     expr_to_z3(ctx, value, &encoding.current_vars, &encoding.signed_vars)
                 {
-                    let ghost_var =
-                        BV::new_const(ctx, format!("ghost_{}", name).as_str(), SOLVER_BV_WIDTH);
-                    solver.assert(&ghost_var._eq(&z3_val));
+                    let ghost_var = encoding.fresh_bv(ctx, &format!("ghost_{}", name));
+                    solver.assert(&encoding.path.implies(&ghost_var._eq(&z3_val)));
                     if type_is_signed(ty) {
                         encoding.signed_vars.insert(name.clone());
                     }
@@ -1448,7 +1667,7 @@ fn encode_block<'ctx>(
                         &type_constraints_for_binding(name, ty),
                     );
                     encoding.var_types.insert(name.clone(), ty.clone());
-                    encoding.current_vars.insert(name.clone(), ghost_var);
+                    encoding.bind_local(name, ghost_var);
                 } else {
                     encoding
                         .failures
@@ -1466,11 +1685,12 @@ fn encode_block<'ctx>(
                 match cond_opt {
                     Some(cond) => {
                         solver.push();
+                        solver.assert(&encoding.path);
                         solver.assert(&cond.not());
                         match solver.check() {
                             SatResult::Unsat => {
                                 solver.pop(1);
-                                solver.assert(&cond);
+                                solver.assert(&encoding.path.implies(&cond));
                             }
                             SatResult::Sat => {
                                 solver.pop(1);
@@ -1502,27 +1722,30 @@ fn encode_block<'ctx>(
             }
             Stmt::Expr(expr) => {
                 process_alloc_side_effects(expr, ctx, solver, encoding);
-                if expr_contains_fncall(expr) {
+                if needs_lowering(expr) {
                     encoding.failures.push(
                         "Function-call expression statements are not modeled by the verifier"
                             .to_string(),
                     );
                 }
             }
-            Stmt::Return(Some(expr)) => {
-                let z3_val_opt =
-                    expr_to_z3(ctx, expr, &encoding.current_vars, &encoding.signed_vars);
-                process_alloc_side_effects(expr, ctx, solver, encoding);
-                if let Some(z3_val) = z3_val_opt {
-                    encoding.current_vars.insert("result".to_string(), z3_val);
-                    encoding.modified.insert("result".to_string());
+            Stmt::Return(expr) => {
+                let result = if let Some(expr) = expr {
+                    let value =
+                        expr_to_z3(ctx, expr, &encoding.current_vars, &encoding.signed_vars);
+                    process_alloc_side_effects(expr, ctx, solver, encoding);
+                    if value.is_none() {
+                        encoding
+                            .failures
+                            .push("return expression could not be encoded safely".into());
+                    }
+                    value
                 } else {
-                    encoding
-                        .failures
-                        .push("return expression could not be encoded safely".to_string());
-                }
+                    None
+                };
+                encoding.finish(solver, post_vars, result);
+                return;
             }
-            _ => {}
         }
     }
 }
@@ -1533,7 +1756,7 @@ fn collect_modified_vars(block: &Block) -> HashSet<String> {
     for stmt in &block.stmts {
         match stmt {
             Stmt::Assign {
-                target: LValue::Ident(name),
+                target: LValue::Ident(name) | LValue::Index { object: name, .. },
                 ..
             } => {
                 modified.insert(name.clone());
@@ -1561,12 +1784,14 @@ fn collect_modified_vars(block: &Block) -> HashSet<String> {
 // Used for loop invariants where we don't have a pre/post split
 fn invariant_to_z3_with_current<'ctx>(
     ctx: &'ctx Context,
+    arrays: arrays::Bindings<'_, 'ctx>,
     inv: &InvariantExpr,
     vars: &HashMap<String, BV<'ctx>>,
     signed_vars: &HashSet<String>,
+    maps: &Maps<'ctx>,
 ) -> Option<Bool<'ctx>> {
     // Reuse the standard invariant_to_z3 by passing current vars as both pre and post
-    invariant_to_z3(ctx, inv, vars, vars, signed_vars)
+    invariant_to_z3(ctx, arrays, inv, vars, vars, signed_vars, (maps, maps))
 }
 
 // Convert an Anvil Expr (used as a condition) to a Z3 Bool
@@ -1756,8 +1981,10 @@ fn expr_to_z3<'ctx>(
     signed_vars: &HashSet<String>,
 ) -> Option<BV<'ctx>> {
     match expr {
+        Expr::StringLit(_) => vars.get(&expr.sequence_key()).cloned(),
         Expr::IntLit(n) => bv_from_i128(ctx, *n),
         Expr::BigIntLit(n) => bv_from_decimal(ctx, n),
+        Expr::AddressLit(a) => bv_from_decimal(ctx, &crate::core::parser::hex_to_decimal(a).ok()?),
         Expr::BoolLit(b) => {
             // Encode booleans as integers: true=1, false=0
             Some(BV::from_i64(ctx, if *b { 1 } else { 0 }, SOLVER_BV_WIDTH))
@@ -1796,6 +2023,7 @@ fn expr_to_z3<'ctx>(
                         BinOp::BitOr => l.bvor(&r),
                         BinOp::BitXor => l.bvxor(&r),
                         BinOp::Shl => l.bvshl(&r),
+                        BinOp::Shr if signed => l.bvashr(&r),
                         BinOp::Shr => l.bvlshr(&r),
                         _ => unreachable!(),
                     })
@@ -2035,6 +2263,10 @@ fn expr_comparison_is_signed(left: &Expr, right: &Expr, signed_vars: &HashSet<St
 fn expr_uses_signed_var(expr: &Expr, signed_vars: &HashSet<String>) -> bool {
     match expr {
         Expr::Ident(name) => signed_vars.contains(name),
+        Expr::IntLit(n) => *n < 0,
+        Expr::UnaryOp {
+            op: UnaryOp::Neg, ..
+        } => true,
         Expr::BinOp { left, right, .. } => {
             expr_uses_signed_var(left, signed_vars) || expr_uses_signed_var(right, signed_vars)
         }
@@ -2074,57 +2306,57 @@ fn expr_uses_signed_var(expr: &Expr, signed_vars: &HashSet<String>) -> bool {
     }
 }
 
-fn expr_contains_fncall(expr: &Expr) -> bool {
+fn needs_lowering(expr: &Expr) -> bool {
     match expr {
-        Expr::FnCall { .. } => true,
-        Expr::BinOp { left, right, .. } => {
-            expr_contains_fncall(left) || expr_contains_fncall(right)
-        }
-        Expr::UnaryOp { operand, .. } => expr_contains_fncall(operand),
+        Expr::BinOp {
+            op: BinOp::Div | BinOp::Mod,
+            ..
+        } => true,
+        Expr::ArrayLit(_) | Expr::FnCall { .. } => true,
+        Expr::BinOp { left, right, .. } => needs_lowering(left) || needs_lowering(right),
+        Expr::UnaryOp { operand, .. } => needs_lowering(operand),
         Expr::MethodCall { object, args, .. } => {
-            expr_contains_fncall(object) || args.iter().any(expr_contains_fncall)
+            needs_lowering(object) || args.iter().any(needs_lowering)
         }
-        Expr::FieldAccess { object, .. } => expr_contains_fncall(object),
-        Expr::Index { object, index } => {
-            expr_contains_fncall(object) || expr_contains_fncall(index)
-        }
+        Expr::FieldAccess { object, .. } => needs_lowering(object),
+        Expr::Index { .. } => true,
         Expr::If {
             condition,
             then_block,
             else_block,
         } => {
-            expr_contains_fncall(condition)
-                || block_contains_fncall(then_block)
-                || else_block.as_ref().is_some_and(block_contains_fncall)
+            needs_lowering(condition)
+                || block_needs_lowering(then_block)
+                || else_block.as_ref().is_some_and(block_needs_lowering)
         }
-        Expr::Block(block) => block_contains_fncall(block),
+        Expr::Block(block) => block_needs_lowering(block),
         _ => false,
     }
 }
 
-fn block_contains_fncall(block: &Block) -> bool {
+fn block_needs_lowering(block: &Block) -> bool {
     block.stmts.iter().any(|stmt| match stmt {
         Stmt::Let { value, .. } | Stmt::Assign { value, .. } | Stmt::Ghost { value, .. } => {
-            expr_contains_fncall(value)
+            needs_lowering(value)
         }
         Stmt::Return(Some(expr))
         | Stmt::Assert {
             condition: expr, ..
-        } => expr_contains_fncall(expr),
+        } => needs_lowering(expr),
         Stmt::If {
             condition,
             then_block,
             else_block,
         } => {
-            expr_contains_fncall(condition)
-                || block_contains_fncall(then_block)
-                || else_block.as_ref().is_some_and(block_contains_fncall)
+            needs_lowering(condition)
+                || block_needs_lowering(then_block)
+                || else_block.as_ref().is_some_and(block_needs_lowering)
         }
         Stmt::While {
             condition, body, ..
-        } => expr_contains_fncall(condition) || block_contains_fncall(body),
-        Stmt::Emit { args, .. } => args.iter().any(expr_contains_fncall),
-        Stmt::Expr(expr) => expr_contains_fncall(expr),
+        } => needs_lowering(condition) || block_needs_lowering(body),
+        Stmt::Emit { args, .. } => args.iter().any(needs_lowering),
+        Stmt::Expr(expr) => needs_lowering(expr),
         _ => false,
     })
 }
@@ -2171,6 +2403,7 @@ fn inv_comparison_is_signed(
 
 fn inv_term_uses_signed_var(term: &InvTerm, signed_vars: &HashSet<String>) -> bool {
     match term {
+        InvTerm::Index { object, .. } => signed_vars.contains(object),
         InvTerm::Var { name, .. } => signed_vars.contains(name),
         InvTerm::FieldAccess { object, field, .. } => {
             signed_vars.contains(&format!("{}_{}", object, field))
@@ -2182,16 +2415,19 @@ fn inv_term_uses_signed_var(term: &InvTerm, signed_vars: &HashSet<String>) -> bo
         InvTerm::FnCall { args, .. } => args
             .iter()
             .any(|arg| inv_term_uses_signed_var(arg, signed_vars)),
-        InvTerm::Literal(_) | InvTerm::BigLiteral(_) => false,
+        InvTerm::Literal(n) => *n < 0,
+        InvTerm::Sequence(_) | InvTerm::BigLiteral(_) => false,
     }
 }
 
 fn invariant_to_z3<'ctx>(
     ctx: &'ctx Context,
+    arrays: arrays::Bindings<'_, 'ctx>,
     inv: &InvariantExpr,
     pre_vars: &HashMap<String, BV<'ctx>>,
     post_vars: &HashMap<String, BV<'ctx>>,
     signed_vars: &HashSet<String>,
+    maps: (&Maps<'ctx>, &Maps<'ctx>),
 ) -> Option<Bool<'ctx>> {
     match inv {
         InvariantExpr::Comparison { left, op, right } => {
@@ -2199,88 +2435,100 @@ fn invariant_to_z3<'ctx>(
             if signed && (!signed_inv_literals_safe(left) || !signed_inv_literals_safe(right)) {
                 return None;
             }
-            let l = inv_term_to_z3(ctx, left, pre_vars, post_vars, signed_vars)?;
-            let r = inv_term_to_z3(ctx, right, pre_vars, post_vars, signed_vars)?;
+            let l = inv_term_to_z3(ctx, arrays, left, pre_vars, post_vars, signed_vars, maps)?;
+            let r = inv_term_to_z3(ctx, arrays, right, pre_vars, post_vars, signed_vars, maps)?;
             Some(compare_inv_bv(&l, op, &r, signed))
         }
-        InvariantExpr::And(a, b) => {
-            let (za, zb) = (
-                invariant_to_z3(ctx, a, pre_vars, post_vars, signed_vars)?,
-                invariant_to_z3(ctx, b, pre_vars, post_vars, signed_vars)?,
-            );
-            Some(Bool::and(ctx, &[&za, &zb]))
-        }
-        InvariantExpr::Or(a, b) => {
-            let (za, zb) = (
-                invariant_to_z3(ctx, a, pre_vars, post_vars, signed_vars)?,
-                invariant_to_z3(ctx, b, pre_vars, post_vars, signed_vars)?,
-            );
-            Some(Bool::or(ctx, &[&za, &zb]))
+        InvariantExpr::And(a, b) | InvariantExpr::Or(a, b) => {
+            let lhs = invariant_to_z3(ctx, arrays, a, pre_vars, post_vars, signed_vars, maps)?;
+            let and = matches!(inv, InvariantExpr::And(..));
+            let evaluate = if and { lhs.clone() } else { lhs.not() };
+            let guard = match arrays.guard {
+                Some(parent) => Bool::and(ctx, &[parent, &evaluate]),
+                None => evaluate,
+            };
+            let rhs = invariant_to_z3(
+                ctx,
+                arrays.guarded(&guard),
+                b,
+                pre_vars,
+                post_vars,
+                signed_vars,
+                maps,
+            )?;
+            Some(if and {
+                Bool::and(ctx, &[&lhs, &rhs])
+            } else {
+                Bool::or(ctx, &[&lhs, &rhs])
+            })
         }
         InvariantExpr::Not(a) => {
-            Some(invariant_to_z3(ctx, a, pre_vars, post_vars, signed_vars)?.not())
+            Some(invariant_to_z3(ctx, arrays, a, pre_vars, post_vars, signed_vars, maps)?.not())
         }
         InvariantExpr::True => Some(Bool::from_bool(ctx, true)),
-        InvariantExpr::Forall { var, domain, body } => {
-            // Quantified assertion: ∀ var ∈ [0, domain) : body
-            // Create a bounded integer variable for the quantifier
-            let bound_var = BV::new_const(ctx, var.as_str(), SOLVER_BV_WIDTH);
-            let zero = BV::from_i64(ctx, 0, SOLVER_BV_WIDTH);
-            let domain_z3 = inv_term_to_z3(ctx, domain, pre_vars, post_vars, signed_vars)?;
-
-            // Construct: ∀ bound_var: (0 <= bound_var < domain) => body
-            // We encode this as: NOT EXISTS bound_var: (0 <= bound_var < domain) AND NOT body
-            // Which Z3 can handle via its quantifier reasoning
-            let mut augmented_pre = pre_vars.clone();
-            augmented_pre.insert(var.clone(), bound_var.clone());
-            let mut augmented_post = post_vars.clone();
-            augmented_post.insert(var.clone(), bound_var.clone());
-
-            let body_z3 = invariant_to_z3(ctx, body, &augmented_pre, &augmented_post, signed_vars)?;
-            let range = Bool::and(
-                ctx,
-                &[&bound_var.bvuge(&zero), &bound_var.bvult(&domain_z3)],
-            );
-            let implication = range.implies(&body_z3);
-
-            // Use Z3's native forall
-            let pattern = z3::Pattern::new(ctx, &[&bound_var as &dyn Ast]);
-            let quantified = z3::ast::forall_const(ctx, &[&bound_var], &[&pattern], &implication);
-            Some(quantified)
-        }
-        InvariantExpr::Exists { var, domain, body } => {
-            // Existential: ∃ var ∈ [0, domain) : body
-            let bound_var = BV::new_const(ctx, var.as_str(), SOLVER_BV_WIDTH);
-            let zero = BV::from_i64(ctx, 0, SOLVER_BV_WIDTH);
-            let domain_z3 = inv_term_to_z3(ctx, domain, pre_vars, post_vars, signed_vars)?;
-
-            let mut augmented_pre = pre_vars.clone();
-            augmented_pre.insert(var.clone(), bound_var.clone());
-            let mut augmented_post = post_vars.clone();
-            augmented_post.insert(var.clone(), bound_var.clone());
-
-            let body_z3 = invariant_to_z3(ctx, body, &augmented_pre, &augmented_post, signed_vars)?;
-            let range = Bool::and(
-                ctx,
-                &[&bound_var.bvuge(&zero), &bound_var.bvult(&domain_z3)],
-            );
-            let conjunction = Bool::and(ctx, &[&range, &body_z3]);
-
-            let pattern = z3::Pattern::new(ctx, &[&bound_var as &dyn Ast]);
-            let quantified = z3::ast::exists_const(ctx, &[&bound_var], &[&pattern], &conjunction);
-            Some(quantified)
+        InvariantExpr::Forall { var, domain, body }
+        | InvariantExpr::Exists { var, domain, body } => {
+            // Resolve the upper bound before introducing a fresh local binder.
+            let upper =
+                inv_term_to_z3(ctx, arrays, domain, pre_vars, post_vars, signed_vars, maps)?;
+            let bound = BV::fresh_const(ctx, "quantified", SOLVER_BV_WIDTH);
+            let mut pre = pre_vars.clone();
+            let mut post = post_vars.clone();
+            let mut signed = signed_vars.clone();
+            signed.remove(var);
+            pre.insert(var.clone(), bound.clone());
+            post.insert(var.clone(), bound.clone());
+            let predicate = invariant_to_z3(ctx, arrays, body, &pre, &post, &signed, maps)?;
+            let range = if inv_term_uses_signed_var(domain, signed_vars) {
+                let positive = upper.bvsgt(&BV::from_u64(ctx, 0, SOLVER_BV_WIDTH));
+                Bool::and(ctx, &[&positive, &bound.bvult(&upper)])
+            } else {
+                bound.bvult(&upper)
+            };
+            Some(if matches!(inv, InvariantExpr::Forall { .. }) {
+                z3::ast::forall_const(ctx, &[&bound], &[], &range.implies(&predicate))
+            } else {
+                z3::ast::exists_const(ctx, &[&bound], &[], &Bool::and(ctx, &[&range, &predicate]))
+            })
         }
     }
 }
 
 fn inv_term_to_z3<'ctx>(
     ctx: &'ctx Context,
+    arrays: arrays::Bindings<'_, 'ctx>,
     term: &InvTerm,
     pre_vars: &HashMap<String, BV<'ctx>>,
     post_vars: &HashMap<String, BV<'ctx>>,
     signed_vars: &HashSet<String>,
+    maps: (&Maps<'ctx>, &Maps<'ctx>),
 ) -> Option<BV<'ctx>> {
     match term {
+        InvTerm::Index {
+            object,
+            indices,
+            is_post,
+        } => {
+            let map = if *is_post {
+                maps.1.get(object)?
+            } else {
+                maps.0.get(object)?
+            };
+            let values = indices
+                .iter()
+                .map(|idx| inv_term_to_z3(ctx, arrays, idx, pre_vars, post_vars, signed_vars, maps))
+                .collect::<Option<Vec<_>>>()?;
+            map.read(&map.key(values)?)
+        }
+        InvTerm::Sequence(e) => arrays::Values {
+            ctx,
+            bindings: arrays,
+            pre: pre_vars,
+            post: post_vars,
+            signed: signed_vars,
+            maps,
+        }
+        .encode(e, arrays.guard.unwrap_or(&Bool::from_bool(ctx, true))),
         InvTerm::Literal(n) => bv_from_i128(ctx, *n),
         InvTerm::BigLiteral(n) => bv_from_decimal(ctx, n),
         InvTerm::Var { name, is_post } => {
@@ -2295,8 +2543,8 @@ fn inv_term_to_z3<'ctx>(
             if signed && (!signed_inv_literals_safe(left) || !signed_inv_literals_safe(right)) {
                 return None;
             }
-            let l = inv_term_to_z3(ctx, left, pre_vars, post_vars, signed_vars)?;
-            let r = inv_term_to_z3(ctx, right, pre_vars, post_vars, signed_vars)?;
+            let l = inv_term_to_z3(ctx, arrays, left, pre_vars, post_vars, signed_vars, maps)?;
+            let r = inv_term_to_z3(ctx, arrays, right, pre_vars, post_vars, signed_vars, maps)?;
             Some(match op {
                 ArithOp::Add => l.bvadd(&r),
                 ArithOp::Sub => l.bvsub(&r),
@@ -2309,6 +2557,7 @@ fn inv_term_to_z3<'ctx>(
                 ArithOp::BitOr => l.bvor(&r),
                 ArithOp::BitXor => l.bvxor(&r),
                 ArithOp::Shl => l.bvshl(&r),
+                ArithOp::Shr if signed => l.bvashr(&r),
                 ArithOp::Shr => l.bvlshr(&r),
             })
         }
@@ -2327,7 +2576,7 @@ fn inv_term_to_z3<'ctx>(
         InvTerm::FnCall { name, args } => {
             let z3_args: Option<Vec<BV<'ctx>>> = args
                 .iter()
-                .map(|arg| inv_term_to_z3(ctx, arg, pre_vars, post_vars, signed_vars))
+                .map(|arg| inv_term_to_z3(ctx, arrays, arg, pre_vars, post_vars, signed_vars, maps))
                 .collect();
             apply_uninterpreted_bv_fn(ctx, name, &z3_args?)
         }
@@ -2468,26 +2717,6 @@ fn get_expr_literal_val(expr: &Expr) -> Option<i128> {
     }
 }
 
-fn gcd(mut a: i128, mut b: i128) -> i128 {
-    while b != 0 {
-        let temp = b;
-        b = a % b;
-        a = temp;
-    }
-    a.abs()
-}
-
-fn is_power_of_two(n: i128) -> Option<u32> {
-    if n <= 0 {
-        return None;
-    }
-    if (n & (n - 1)) == 0 {
-        Some(n.trailing_zeros())
-    } else {
-        None
-    }
-}
-
 fn simplify_inv_term(
     term: &InvTerm,
     constants: &HashMap<String, i128>,
@@ -2506,108 +2735,14 @@ fn simplify_inv_term(
             let left_sim = simplify_inv_term(left, constants, true);
             let right_sim = simplify_inv_term(right, constants, true);
 
-            // Algebraic simplification for (X * a) / b
-            if *op == ArithOp::Div {
-                if let Some(b) = get_literal_val(&right_sim) {
-                    if b != 0 {
-                        // Check if left is (X * a) or (a * X)
-                        if let InvTerm::BinOp {
-                            left: ref xl,
-                            op: ArithOp::Mul,
-                            right: ref xr,
-                        } = left_sim
-                        {
-                            let (x, r_term) = (xl.as_ref(), xr.as_ref());
-                            if let Some(a) = get_literal_val(r_term) {
-                                let g = gcd(a, b);
-                                let a_prime = a / g;
-                                let b_prime = b / g;
-                                if a_prime == 1 {
-                                    if let Some(k) = is_power_of_two(b_prime) {
-                                        return InvTerm::BinOp {
-                                            left: Box::new(x.clone()),
-                                            op: ArithOp::Shr,
-                                            right: Box::new(InvTerm::Literal(k as i128)),
-                                        };
-                                    } else {
-                                        return InvTerm::BinOp {
-                                            left: Box::new(x.clone()),
-                                            op: ArithOp::Div,
-                                            right: Box::new(InvTerm::Literal(b_prime)),
-                                        };
-                                    }
-                                } else {
-                                    let new_left = InvTerm::BinOp {
-                                        left: Box::new(x.clone()),
-                                        op: ArithOp::Mul,
-                                        right: Box::new(InvTerm::Literal(a_prime)),
-                                    };
-                                    return InvTerm::BinOp {
-                                        left: Box::new(new_left),
-                                        op: ArithOp::Div,
-                                        right: Box::new(InvTerm::Literal(b_prime)),
-                                    };
-                                }
-                            }
-                        }
-                        if let InvTerm::BinOp {
-                            left: ref xl,
-                            op: ArithOp::Mul,
-                            right: ref xr,
-                        } = left_sim
-                        {
-                            let (l_term, x) = (xl.as_ref(), xr.as_ref());
-                            if let Some(a) = get_literal_val(l_term) {
-                                let g = gcd(a, b);
-                                let a_prime = a / g;
-                                let b_prime = b / g;
-                                if a_prime == 1 {
-                                    if let Some(k) = is_power_of_two(b_prime) {
-                                        return InvTerm::BinOp {
-                                            left: Box::new(x.clone()),
-                                            op: ArithOp::Shr,
-                                            right: Box::new(InvTerm::Literal(k as i128)),
-                                        };
-                                    } else {
-                                        return InvTerm::BinOp {
-                                            left: Box::new(x.clone()),
-                                            op: ArithOp::Div,
-                                            right: Box::new(InvTerm::Literal(b_prime)),
-                                        };
-                                    }
-                                } else {
-                                    let new_left = InvTerm::BinOp {
-                                        left: Box::new(InvTerm::Literal(a_prime)),
-                                        op: ArithOp::Mul,
-                                        right: Box::new(x.clone()),
-                                    };
-                                    return InvTerm::BinOp {
-                                        left: Box::new(new_left),
-                                        op: ArithOp::Div,
-                                        right: Box::new(InvTerm::Literal(b_prime)),
-                                    };
-                                }
-                            }
-                        }
-
-                        // Divisor is a power of two: X / b -> X >> k
-                        if let Some(k) = is_power_of_two(b) {
-                            return InvTerm::BinOp {
-                                left: Box::new(left_sim),
-                                op: ArithOp::Shr,
-                                right: Box::new(InvTerm::Literal(k as i128)),
-                            };
-                        }
-                    }
-                }
-            }
-
-            // Constant folding
+            // Keep division until signedness is known. A shift rounds negative
+            // quotients down, and cancelling factors can hide bit-vector overflow.
+            // Leave overflow to the 256-bit solver instead of wrapping at i128.
             if let (Some(a), Some(b)) = (get_literal_val(&left_sim), get_literal_val(&right_sim)) {
                 let folded = match op {
-                    ArithOp::Add => Some(a.wrapping_add(b)),
-                    ArithOp::Sub => Some(a.wrapping_sub(b)),
-                    ArithOp::Mul => Some(a.wrapping_mul(b)),
+                    ArithOp::Add => a.checked_add(b),
+                    ArithOp::Sub => a.checked_sub(b),
+                    ArithOp::Mul => a.checked_mul(b),
                     ArithOp::Div => {
                         if b != 0 {
                             Some(a.wrapping_div(b))
@@ -2625,8 +2760,8 @@ fn simplify_inv_term(
                     ArithOp::BitAnd => Some(a & b),
                     ArithOp::BitOr => Some(a | b),
                     ArithOp::BitXor => Some(a ^ b),
-                    ArithOp::Shl => Some(a.wrapping_shl(b as u32)),
-                    ArithOp::Shr => Some(a.wrapping_shr(b as u32)),
+                    // Shift counts and the result must retain the full solver width.
+                    ArithOp::Shl | ArithOp::Shr => None,
                 };
                 if let Some(val) = folded {
                     return InvTerm::Literal(val);
@@ -2677,12 +2812,20 @@ fn simplify_invariant_expr(
         InvariantExpr::Forall { var, domain, body } => InvariantExpr::Forall {
             var: var.clone(),
             domain: Box::new(simplify_inv_term(domain, constants, false)),
-            body: Box::new(simplify_invariant_expr(body, constants)),
+            body: {
+                let mut scoped = constants.clone();
+                scoped.remove(var);
+                Box::new(simplify_invariant_expr(body, &scoped))
+            },
         },
         InvariantExpr::Exists { var, domain, body } => InvariantExpr::Exists {
             var: var.clone(),
             domain: Box::new(simplify_inv_term(domain, constants, false)),
-            body: Box::new(simplify_invariant_expr(body, constants)),
+            body: {
+                let mut scoped = constants.clone();
+                scoped.remove(var);
+                Box::new(simplify_invariant_expr(body, &scoped))
+            },
         },
         InvariantExpr::True => InvariantExpr::True,
     }
@@ -2715,109 +2858,17 @@ fn simplify_expr(expr: &Expr, constants: &HashMap<String, i128>, in_arith_op: bo
             let left_sim = simplify_expr(left, constants, is_arith);
             let right_sim = simplify_expr(right, constants, is_arith);
 
-            // Algebraic simplification for (X * a) / b
-            if *op == BinOp::Div {
-                if let Some(b) = get_expr_literal_val(&right_sim) {
-                    if b != 0 {
-                        if let Expr::BinOp {
-                            left: ref xl,
-                            op: BinOp::Mul,
-                            right: ref xr,
-                        } = left_sim
-                        {
-                            let (x, r_term) = (xl.as_ref(), xr.as_ref());
-                            if let Some(a) = get_expr_literal_val(r_term) {
-                                let g = gcd(a, b);
-                                let a_prime = a / g;
-                                let b_prime = b / g;
-                                if a_prime == 1 {
-                                    if let Some(k) = is_power_of_two(b_prime) {
-                                        return Expr::BinOp {
-                                            left: Box::new(x.clone()),
-                                            op: BinOp::Shr,
-                                            right: Box::new(Expr::IntLit(k as i128)),
-                                        };
-                                    } else {
-                                        return Expr::BinOp {
-                                            left: Box::new(x.clone()),
-                                            op: BinOp::Div,
-                                            right: Box::new(Expr::IntLit(b_prime)),
-                                        };
-                                    }
-                                } else {
-                                    let new_left = Expr::BinOp {
-                                        left: Box::new(x.clone()),
-                                        op: BinOp::Mul,
-                                        right: Box::new(Expr::IntLit(a_prime)),
-                                    };
-                                    return Expr::BinOp {
-                                        left: Box::new(new_left),
-                                        op: BinOp::Div,
-                                        right: Box::new(Expr::IntLit(b_prime)),
-                                    };
-                                }
-                            }
-                        }
-                        if let Expr::BinOp {
-                            left: ref xl,
-                            op: BinOp::Mul,
-                            right: ref xr,
-                        } = left_sim
-                        {
-                            let (l_term, x) = (xl.as_ref(), xr.as_ref());
-                            if let Some(a) = get_expr_literal_val(l_term) {
-                                let g = gcd(a, b);
-                                let a_prime = a / g;
-                                let b_prime = b / g;
-                                if a_prime == 1 {
-                                    if let Some(k) = is_power_of_two(b_prime) {
-                                        return Expr::BinOp {
-                                            left: Box::new(x.clone()),
-                                            op: BinOp::Shr,
-                                            right: Box::new(Expr::IntLit(k as i128)),
-                                        };
-                                    } else {
-                                        return Expr::BinOp {
-                                            left: Box::new(x.clone()),
-                                            op: BinOp::Div,
-                                            right: Box::new(Expr::IntLit(b_prime)),
-                                        };
-                                    }
-                                } else {
-                                    let new_left = Expr::BinOp {
-                                        left: Box::new(Expr::IntLit(a_prime)),
-                                        op: BinOp::Mul,
-                                        right: Box::new(x.clone()),
-                                    };
-                                    return Expr::BinOp {
-                                        left: Box::new(new_left),
-                                        op: BinOp::Div,
-                                        right: Box::new(Expr::IntLit(b_prime)),
-                                    };
-                                }
-                            }
-                        }
-
-                        if let Some(k) = is_power_of_two(b) {
-                            return Expr::BinOp {
-                                left: Box::new(left_sim),
-                                op: BinOp::Shr,
-                                right: Box::new(Expr::IntLit(k as i128)),
-                            };
-                        }
-                    }
-                }
-            }
-
-            // Constant folding
+            // Keep division until signedness is known. A shift rounds negative
+            // quotients down, and cancelling factors can hide bit-vector overflow.
+            // Leave overflow to the 256-bit solver instead of wrapping at i128.
             if let (Some(a), Some(b)) = (
                 get_expr_literal_val(&left_sim),
                 get_expr_literal_val(&right_sim),
             ) {
                 let folded = match op {
-                    BinOp::Add => Some(a.wrapping_add(b)),
-                    BinOp::Sub => Some(a.wrapping_sub(b)),
-                    BinOp::Mul => Some(a.wrapping_mul(b)),
+                    BinOp::Add => a.checked_add(b),
+                    BinOp::Sub => a.checked_sub(b),
+                    BinOp::Mul => a.checked_mul(b),
                     BinOp::Div => {
                         if b != 0 {
                             Some(a.wrapping_div(b))
@@ -2835,8 +2886,8 @@ fn simplify_expr(expr: &Expr, constants: &HashMap<String, i128>, in_arith_op: bo
                     BinOp::BitAnd => Some(a & b),
                     BinOp::BitOr => Some(a | b),
                     BinOp::BitXor => Some(a ^ b),
-                    BinOp::Shl => Some(a.wrapping_shl(b as u32)),
-                    BinOp::Shr => Some(a.wrapping_shr(b as u32)),
+                    // Shift counts and the result must retain the full solver width.
+                    BinOp::Shl | BinOp::Shr => None,
                     _ => None,
                 };
                 if let Some(val) = folded {
@@ -2939,9 +2990,12 @@ fn simplify_lvalue(lval: &LValue, constants: &HashMap<String, i128>) -> LValue {
             object: object.clone(),
             field: field.clone(),
         },
-        LValue::Index { object, index } => LValue::Index {
+        LValue::Index { object, indices } => LValue::Index {
             object: object.clone(),
-            index: Box::new(simplify_expr(index, constants, false)),
+            indices: indices
+                .iter()
+                .map(|x| simplify_expr(x, constants, false))
+                .collect(),
         },
     }
 }
@@ -3173,6 +3227,7 @@ fn process_alloc_side_effects<'ctx>(
             let cap_bv = BV::from_i64(ctx, capacity, SOLVER_BV_WIDTH);
             let new_offset = current_offset.bvadd(&size_bv);
             solver.push();
+            solver.assert(&encoding.path);
             solver.assert(&new_offset.bvugt(&cap_bv));
             match solver.check() {
                 SatResult::Sat => {
@@ -3190,7 +3245,7 @@ fn process_alloc_side_effects<'ctx>(
                 SatResult::Unsat => {}
             }
             solver.pop(1);
-            solver.assert(&new_offset.bvule(&cap_bv));
+            solver.assert(&encoding.path.implies(&new_offset.bvule(&cap_bv)));
 
             let ssa_var = encoding.fresh_bv(ctx, &format!("{}_offset_ssa", arena_name));
             solver.assert(&ssa_var._eq(&new_offset));

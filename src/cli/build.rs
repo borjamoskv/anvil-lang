@@ -2,13 +2,16 @@ use colored::Colorize;
 use std::path::Path;
 use tracing::{error, info, info_span};
 
-use crate::core::ast::{Block, Expr, Item, Program, Stmt, Type};
 use crate::core::{parser, typechecker};
-use crate::engine::{codegen, llvm_ir, verifier};
+use crate::engine::{codegen, verifier};
 
-pub fn cmd_build(file: &Path, output: &Path, target: &str, timeout_ms: u64) {
+pub fn cmd_build(file: &Path, output: &Path, target: &str, timeout_ms: u64, wide_integers: bool) {
     let _span =
         info_span!("cmd_build", file = %file.display(), target = target, timeout_ms).entered();
+    if wide_integers && target == "silicon" {
+        eprintln!("  ✗ --wide-integers is only supported by Rust and LLVM");
+        std::process::exit(1);
+    }
     if !matches!(target, "rust" | "llvm" | "silicon") {
         error!(target, "Unsupported build target");
         eprintln!(
@@ -96,20 +99,15 @@ pub fn cmd_build(file: &Path, output: &Path, target: &str, timeout_ms: u64) {
         std::process::exit(1);
     }
 
-    if let Some(reason) = unsupported_build_feature(&program, target) {
-        error!(target, reason, "Build aborted: backend feature unsupported");
-        eprintln!(
-            "  {} Cannot build {} artifact: {}",
-            "✗".bright_red().bold(),
-            target,
-            reason
-        );
-        std::process::exit(1);
-    }
-
+    let native = || {
+        codegen::generate_native(&program, &type_env, &results, target).unwrap_or_else(|reason| {
+            eprintln!("  ✗ Cannot build {target} artifact: {reason}");
+            std::process::exit(1)
+        })
+    };
     if target == "llvm" {
         eprintln!("  {} Generating LLVM IR...", "→".bright_blue());
-        let llvm_ir = llvm_ir::generate_llvm_ir(&program);
+        let llvm_ir = native();
         let out_path = output.with_extension("ll");
         match std::fs::write(&out_path, &llvm_ir) {
             Ok(_) => {
@@ -189,7 +187,7 @@ pub fn cmd_build(file: &Path, output: &Path, target: &str, timeout_ms: u64) {
         }
     } else {
         eprintln!("  {} Generating Rust...", "→".bright_blue());
-        let rust_code = codegen::generate_rust(&program);
+        let rust_code = native();
         let out_path = output.with_extension("rs");
         match std::fs::write(&out_path, &rust_code) {
             Ok(_) => {
@@ -216,193 +214,6 @@ pub fn cmd_build(file: &Path, output: &Path, target: &str, timeout_ms: u64) {
 
     // ── CORTEX Provenance Manifest ───────────────────────────────────
     emit_cortex_manifest(file, output, timeout_ms, &results);
-}
-
-fn unsupported_build_feature(program: &Program, target: &str) -> Option<&'static str> {
-    if target == "silicon" {
-        return None;
-    }
-    if program.items.iter().any(item_uses_u256_or_big_literal) {
-        return Some(match target {
-            "rust" => "the Rust backend does not yet emit a runtime U256 implementation",
-            "llvm" => "the LLVM backend does not yet emit coherent i256 operations",
-            _ => "unsupported backend target",
-        });
-    }
-    if program.items.iter().any(item_uses_address_literal) {
-        return Some(match target {
-            "rust" => "the Rust backend does not yet lower address literals",
-            "llvm" => "the LLVM backend does not yet lower address literals",
-            _ => "unsupported backend target",
-        });
-    }
-    None
-}
-
-fn item_uses_u256_or_big_literal(item: &Item) -> bool {
-    match item {
-        Item::Function(f) => {
-            f.params.iter().any(|p| type_uses_u256(&p.ty))
-                || f.return_type.as_ref().is_some_and(type_uses_u256)
-                || block_uses_u256_or_big_literal(&f.body)
-        }
-        Item::Struct(s) => s.fields.iter().any(|f| type_uses_u256(&f.ty)),
-        Item::Const(c) => type_uses_u256(&c.ty) || expr_uses_big_literal(&c.value),
-        Item::Contract(c) => {
-            c.state_vars.iter().any(|sv| {
-                type_uses_u256(&sv.ty) || sv.default.as_ref().is_some_and(expr_uses_big_literal)
-            }) || c
-                .functions
-                .iter()
-                .any(|f| item_uses_u256_or_big_literal(&Item::Function(f.clone())))
-        }
-        Item::GhostVar(g) => type_uses_u256(&g.ty) || expr_uses_big_literal(&g.value),
-    }
-}
-
-fn item_uses_address_literal(item: &Item) -> bool {
-    match item {
-        Item::Function(f) => block_uses_address_literal(&f.body),
-        Item::Const(c) => expr_uses_address_literal(&c.value),
-        Item::Contract(c) => {
-            c.state_vars
-                .iter()
-                .any(|sv| sv.default.as_ref().is_some_and(expr_uses_address_literal))
-                || c.functions
-                    .iter()
-                    .any(|f| item_uses_address_literal(&Item::Function(f.clone())))
-        }
-        Item::GhostVar(g) => expr_uses_address_literal(&g.value),
-        _ => false,
-    }
-}
-
-fn type_uses_u256(ty: &Type) -> bool {
-    match ty {
-        Type::U256 => true,
-        Type::Array(inner) | Type::Option(inner) => type_uses_u256(inner),
-        Type::Map(key, value) | Type::Result(key, value) => {
-            type_uses_u256(key) || type_uses_u256(value)
-        }
-        _ => false,
-    }
-}
-
-fn block_uses_u256_or_big_literal(block: &Block) -> bool {
-    block.stmts.iter().any(|stmt| match stmt {
-        Stmt::Let { ty, value, .. } => {
-            ty.as_ref().is_some_and(type_uses_u256) || expr_uses_big_literal(value)
-        }
-        Stmt::Assign { value, .. } | Stmt::Ghost { value, .. } => expr_uses_big_literal(value),
-        Stmt::Return(Some(expr))
-        | Stmt::Assert {
-            condition: expr, ..
-        } => expr_uses_big_literal(expr),
-        Stmt::If {
-            condition,
-            then_block,
-            else_block,
-        } => {
-            expr_uses_big_literal(condition)
-                || block_uses_u256_or_big_literal(then_block)
-                || else_block
-                    .as_ref()
-                    .is_some_and(block_uses_u256_or_big_literal)
-        }
-        Stmt::While {
-            condition, body, ..
-        } => expr_uses_big_literal(condition) || block_uses_u256_or_big_literal(body),
-        Stmt::Emit { args, .. } => args.iter().any(expr_uses_big_literal),
-        Stmt::Expr(expr) => expr_uses_big_literal(expr),
-        _ => false,
-    })
-}
-
-fn block_uses_address_literal(block: &Block) -> bool {
-    block.stmts.iter().any(|stmt| match stmt {
-        Stmt::Let { value, .. } | Stmt::Assign { value, .. } | Stmt::Ghost { value, .. } => {
-            expr_uses_address_literal(value)
-        }
-        Stmt::Return(Some(expr))
-        | Stmt::Assert {
-            condition: expr, ..
-        } => expr_uses_address_literal(expr),
-        Stmt::If {
-            condition,
-            then_block,
-            else_block,
-        } => {
-            expr_uses_address_literal(condition)
-                || block_uses_address_literal(then_block)
-                || else_block.as_ref().is_some_and(block_uses_address_literal)
-        }
-        Stmt::While {
-            condition, body, ..
-        } => expr_uses_address_literal(condition) || block_uses_address_literal(body),
-        Stmt::Emit { args, .. } => args.iter().any(expr_uses_address_literal),
-        Stmt::Expr(expr) => expr_uses_address_literal(expr),
-        _ => false,
-    })
-}
-
-fn expr_uses_big_literal(expr: &Expr) -> bool {
-    match expr {
-        Expr::BigIntLit(_) => true,
-        Expr::BinOp { left, right, .. } => {
-            expr_uses_big_literal(left) || expr_uses_big_literal(right)
-        }
-        Expr::UnaryOp { operand, .. } => expr_uses_big_literal(operand),
-        Expr::FnCall { args, .. } => args.iter().any(expr_uses_big_literal),
-        Expr::MethodCall { object, args, .. } => {
-            expr_uses_big_literal(object) || args.iter().any(expr_uses_big_literal)
-        }
-        Expr::FieldAccess { object, .. } => expr_uses_big_literal(object),
-        Expr::Index { object, index } => {
-            expr_uses_big_literal(object) || expr_uses_big_literal(index)
-        }
-        Expr::If {
-            condition,
-            then_block,
-            else_block,
-        } => {
-            expr_uses_big_literal(condition)
-                || block_uses_u256_or_big_literal(then_block)
-                || else_block
-                    .as_ref()
-                    .is_some_and(block_uses_u256_or_big_literal)
-        }
-        Expr::Block(block) => block_uses_u256_or_big_literal(block),
-        _ => false,
-    }
-}
-
-fn expr_uses_address_literal(expr: &Expr) -> bool {
-    match expr {
-        Expr::AddressLit(_) => true,
-        Expr::BinOp { left, right, .. } => {
-            expr_uses_address_literal(left) || expr_uses_address_literal(right)
-        }
-        Expr::UnaryOp { operand, .. } => expr_uses_address_literal(operand),
-        Expr::FnCall { args, .. } => args.iter().any(expr_uses_address_literal),
-        Expr::MethodCall { object, args, .. } => {
-            expr_uses_address_literal(object) || args.iter().any(expr_uses_address_literal)
-        }
-        Expr::FieldAccess { object, .. } => expr_uses_address_literal(object),
-        Expr::Index { object, index } => {
-            expr_uses_address_literal(object) || expr_uses_address_literal(index)
-        }
-        Expr::If {
-            condition,
-            then_block,
-            else_block,
-        } => {
-            expr_uses_address_literal(condition)
-                || block_uses_address_literal(then_block)
-                || else_block.as_ref().is_some_and(block_uses_address_literal)
-        }
-        Expr::Block(block) => block_uses_address_literal(block),
-        _ => false,
-    }
 }
 
 fn program_function_count(program: &crate::core::ast::Program) -> usize {

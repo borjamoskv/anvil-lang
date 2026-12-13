@@ -961,6 +961,106 @@ fn soundness_no_invariants_not_verified() {
 }
 
 #[test]
+fn soundness_body_and_postconditions_agree_on_precedence() {
+    let path = temp_anvil_source(
+        "precedence",
+        r#"
+fn arithmetic(mut x: u64) -> u64
+    where { x == 2, x' == x + 3 * 4, x' == 14 }
+{
+    x = x + 3 * 4;
+    return x;
+}
+
+fn parentheses(mut x: u64) -> u64
+    where { x' == 20 }
+{
+    x = (2 + 3) * 4;
+    return x;
+}
+
+fn bits(mut x: u64) -> u64
+    where { x == 3, x' == x << 1 + 1 | 2, x' == 14 }
+{
+    x = x << 1 + 1 | 2;
+    return x;
+}
+
+fn logic(mut x: u64) -> u64
+    where { x == 3, x' == 7 }
+{
+    if x == 3 || x == 4 && x == 5 {
+        x = 7;
+    }
+    return x;
+}
+"#,
+    );
+    let (success, json, stdout, stderr) = run_anvil_check_json_path(&path);
+    let _ = std::fs::remove_file(&path);
+    assert!(success, "{stdout}\n{stderr}");
+    assert_eq!(json["status"], "VERIFIED");
+    assert_eq!(json["results"].as_array().unwrap().len(), 4);
+}
+
+#[test]
+fn soundness_left_fold_result_is_rejected_without_parentheses() {
+    let path = temp_anvil_source(
+        "wrong_result",
+        "fn f(mut x: u64) -> u64 where { x' == 20 } { x = 2 + 3 * 4; return x; }",
+    );
+    let (success, json, stdout, stderr) = run_anvil_check_json_path(&path);
+    let _ = std::fs::remove_file(&path);
+    assert!(!success, "{stdout}\n{stderr}");
+    assert_eq!(json["status"], "REJECTED");
+}
+
+#[test]
+fn soundness_chained_postcondition_cannot_drop_the_upper_bound() {
+    let path = temp_anvil_source(
+        "chained_comparison",
+        "fn f(mut x: u64) -> u64 where { 0 < x' < 5 } { x = 9; return x; }",
+    );
+    let (success, json, stdout, stderr) = run_anvil_check_json_path(&path);
+    let _ = std::fs::remove_file(&path);
+    assert!(!success, "{stdout}\n{stderr}");
+    assert_eq!(json["status"], "PARSE_ERROR");
+    assert_eq!(json["proof_hash"], serde_json::Value::Null);
+    assert!(json["errors"][0]["detail"].as_str().unwrap().contains("&&"));
+}
+
+#[test]
+fn soundness_explicit_range_checks_both_bounds() {
+    for (value, expected) in [(0, "REJECTED"), (3, "VERIFIED"), (9, "REJECTED")] {
+        let path = temp_anvil_source(
+            "explicit_range",
+            &format!(
+                "fn f(mut x: u64) -> u64 where {{ 0 < x' && x' < 5 }} {{ x = {value}; return x; }}"
+            ),
+        );
+        let (success, json, stdout, stderr) = run_anvil_check_json_path(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(success, expected == "VERIFIED", "{stdout}\n{stderr}");
+        assert_eq!(json["status"], expected);
+    }
+}
+
+#[test]
+fn soundness_empty_then_keeps_else_on_the_false_path() {
+    let path = temp_anvil_source(
+        "empty_then",
+        "fn f(mut x: u64) -> u64 where { x == 0, x' == 1 } {
+            if x > 0 {} else { x = 1; }
+            return x;
+        }",
+    );
+    let (success, json, stdout, stderr) = run_anvil_check_json_path(&path);
+    let _ = std::fs::remove_file(&path);
+    assert!(success, "{stdout}\n{stderr}");
+    assert_eq!(json["status"], "VERIFIED");
+}
+
+#[test]
 fn soundness_impossible_if_branch_rejected() {
     let path = temp_anvil_source(
         "impossible_if",
@@ -1585,7 +1685,7 @@ fn signed_huge_literal(mut x: i128) -> i128
 }
 
 #[test]
-fn soundness_build_u256_backends_fail_closed() {
+fn soundness_build_u256_backends_preserve_high_bits_by_default() {
     let path = temp_anvil_source(
         "build_u256_fail_closed",
         r#"
@@ -1600,17 +1700,17 @@ fn build_u256_fail_closed(mut x: u256) -> u256
     let (rust_success, rust_output) = run_anvil_build_path(&path, "rust");
     let (llvm_success, llvm_output) = run_anvil_build_path(&path, "llvm");
     let _ = std::fs::remove_file(&path);
-
-    assert!(
-        !rust_success && rust_output.contains("U256"),
-        "Rust backend must reject unsupported u256 explicitly: {}",
-        rust_output
-    );
-    assert!(
-        !llvm_success && llvm_output.contains("i256"),
-        "LLVM backend must reject unsupported i256 explicitly: {}",
-        llvm_output
-    );
+    assert!(rust_success, "{rust_output}");
+    assert!(llvm_success, "{llvm_output}");
+    let stem = path.file_stem().unwrap().to_str().unwrap();
+    let prefix = std::env::temp_dir().join(format!("anvil_test_{stem}"));
+    let rust = std::fs::read_to_string(prefix.with_extension("rs")).unwrap();
+    let llvm = std::fs::read_to_string(prefix.with_extension("ll")).unwrap();
+    assert!(rust.contains("U256([0, 1, 0, 0])"), "{rust}");
+    assert!(llvm.contains("store i256 18446744073709551616,"), "{llvm}");
+    for ext in ["rs", "ll", "cortex_manifest.json"] {
+        let _ = std::fs::remove_file(prefix.with_extension(ext));
+    }
 }
 
 #[test]
