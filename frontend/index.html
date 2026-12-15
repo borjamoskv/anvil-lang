@@ -517,12 +517,13 @@
                         <div class="dot"></div>
                     </div>
                 </div>
-                <textarea id="code" spellcheck="false" aria-label="Anvil Source Code (.anv)">fn transfer(sender_balance: u64, receiver_balance: u64, amount: u64) -> u64
+                <textarea id="code" spellcheck="false" aria-label="Anvil Source Code (.anv)">fn transfer(mut sender_balance: u64, mut receiver_balance: u64, amount: u64) -> u64
     where {
         amount > 0,
         sender_balance >= amount,
         sender_balance' + receiver_balance' == sender_balance + receiver_balance,
-        sender_balance' == sender_balance - amount
+        sender_balance' == sender_balance - amount,
+        receiver_balance' == receiver_balance + amount
     }
 {
     sender_balance -= amount;
@@ -804,18 +805,7 @@ fn check_profit(
         return 0;
     }
 }`,
-        transfer: `fn transfer(sender_balance: u64, receiver_balance: u64, amount: u64) -> u64
-    where {
-        amount > 0,
-        sender_balance >= amount,
-        sender_balance' + receiver_balance' == sender_balance + receiver_balance,
-        sender_balance' == sender_balance - amount
-    }
-{
-    sender_balance -= amount;
-    receiver_balance += amount;
-    return sender_balance;
-}`,
+        transfer: document.getElementById('code').defaultValue,
         k2: `// K2 Lending — Close Factor Bypass
 // Vector 2: Double-call exceeds 50% cap (SHOULD FAIL → proves vuln)
 fn double_liquidation_bypass(

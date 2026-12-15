@@ -698,6 +698,22 @@ fn regression_check_rejects_zero_timeout() {
 }
 
 #[test]
+fn saas_initial_transfer_passes_type_check_and_verification() {
+    let portal = include_str!("../frontend/index.html");
+    let source = portal
+        .split_once("<textarea id=\"code\"")
+        .and_then(|(_, attrs)| attrs.split_once('>'))
+        .and_then(|(_, body)| body.split_once("</textarea>"))
+        .map(|(example, _)| example)
+        .expect("SaaS editor should have a starter program");
+    let path = temp_anvil_source("saas_transfer", source);
+    let (success, json, stdout, stderr) = run_anvil_check_json_path(&path);
+    std::fs::remove_file(path).unwrap();
+    assert!(success, "{stdout}\n{stderr}");
+    assert_eq!(json["status"], "VERIFIED");
+}
+
+#[test]
 fn regression_check_json_counterexample_contract() {
     let (success, json, stdout, stderr) = run_anvil_check_json("reentrancy.anv");
     assert!(
