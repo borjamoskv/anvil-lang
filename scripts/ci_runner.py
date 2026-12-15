@@ -20,14 +20,14 @@ MARKET = "services/proof-market/Cargo.toml"
 GROUPS = ("build", "parse", "regression", "soundness", "verify", "other")
 INTEGRATION = ["integration-prepare"] + [f"integration-{group}" for group in GROUPS]
 QUICK = [
-    "runner-tests", "fmt-anvil", "fmt-market", "check-anvil", "check-market",
+    "runner-tests", "render-demo-tests", "fmt-anvil", "fmt-market", "check-anvil", "check-market",
     "unit-anvil", "p2-semantics", "unit-market", "lean-kernel",
 ]
 SUITES = {
     "quick": QUICK,
     "smoke": ["check-anvil", "unit-anvil", "build-anvil"] + INTEGRATION
     + ["doctor", "transfer", "saas"],
-    "full": ["runner-tests", "fmt-anvil", "fmt-market", "build-anvil", "build-market",
+    "full": ["runner-tests", "render-demo-tests", "fmt-anvil", "fmt-market", "build-anvil", "build-market",
              "unit-anvil", "p2-semantics", "unit-market", "lean-kernel"] + INTEGRATION
     + ["market-http", "market-amm", "hello", "transfer", "doctor", "saas",
        "release-anvil", "release-market"],
@@ -204,6 +204,7 @@ class Runner:
         cargo = ["cargo"]
         commands = {
             "runner-tests": [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_ci_runner.py"],
+            "render-demo-tests": [sys.executable, "tests/test_render_demo.py"],
             "fmt-anvil": cargo + ["fmt", "--", "--check"],
             "fmt-market": cargo + ["fmt", "--manifest-path", MARKET, "--", "--check"],
             "check-anvil": cargo + ["check", "--bin", "anvil"],

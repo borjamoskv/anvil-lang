@@ -47,7 +47,7 @@ cargo run
 
 ## Proof Market and Stripe Checkout
 
-The [Render Blueprint](../render.yaml) starts with checkout disabled. In this state the portal and health endpoint work, `GET /v1/config` reports `mode: "unavailable"` with no amount or currency, and `POST /v1/checkout` returns 503. Mock proof requests are rejected. There is no default price.
+Both [Render Blueprints](#deploy-both-services-to-render) start with checkout disabled. In this state the portal and health endpoint work, `GET /v1/config` reports `mode: "unavailable"` with no amount or currency, and `POST /v1/checkout` returns 503. Mock proof requests are rejected. There is no default price.
 
 To test Stripe, first choose a price and currency. Configure the market service only. Keep `ANVIL_STRIPE_LIVE=0`, provide a Stripe test secret in the hosting provider's secret settings, and set the variables in the table below. Set `ANVIL_CHECKOUT_DISABLED=0` in the Blueprint only when the service is ready to accept test orders. Restart and check that the portal shows **Stripe test**, the exact price and the correct currency before submitting anything. Never set `ANVIL_ALLOW_MOCK_PAYMENT` in a hosted service.
 
@@ -315,7 +315,31 @@ RUST_LOG=info anvil saas --port 3000
 
 ## Deploy both services to Render
 
-The repository includes one [Dockerfile](../Dockerfile) and a [Render Blueprint](../render.yaml). The Blueprint creates **two paid web services** with separate 1 GB persistent disks in Frankfurt. Each has one 0.5 CPU, 512 MB instance and a Render-managed HTTPS hostname. Review [Render pricing](https://render.com/pricing), bandwidth, build usage and the workspace plan before applying. Free web services cannot persist SQLite across deploys.
+Both Blueprints use the same [Dockerfile](../Dockerfile). Check the Blueprint path before approving the first sync. Render defaults to the paid `render.yaml` path.
+
+### Free demos
+
+Select [`render.free.yaml`](../render.free.yaml) for the SaaS compiler and Proof Market demos in Frankfurt. Confirm that both services use the **Free** plan with no disks. Leave Blueprint auto-sync off. Both services disable automatic code deploys. Keep Stripe disabled.
+
+Each service spins down after 15 minutes without inbound traffic. The next request can take about a minute. **Spin-down, restart and redeploy erase that service's SQLite data**, including any local history and key revocations. The compiler seeds an empty database from `ANVIL_BOOTSTRAP_KEY` on startup. To retire the demo key, replace it in the compiler's Render environment settings and redeploy.
+
+The [free plan](https://render.com/docs/free) shares 750 instance hours per month across the workspace. Running both demos for an hour uses two hours. Render suspends free web services when the hours run out. Without a payment method, exhausting bandwidth also suspends services, and exhausting build minutes blocks new builds until the next month. Adding a payment method can incur bandwidth and build overage charges.
+
+#### Check a deployed pair
+
+Sign in with the [Render CLI](https://render.com/docs/cli) and select the workspace containing the demos. Run this command from the repository root with the exact service names shown in the dashboard, including any suffixes.
+
+```sh
+python3 scripts/check_render_demo.py anvil-saas-example anvil-proof-market-example
+```
+
+The check confirms that each service has one free instance, no disk and automatic code deploys disabled. It compares the live Git revisions, reads both health endpoints and portals, and checks that the market reports checkout unavailable with no price or currency. Success prints JSON. A failed check exits with a nonzero status. Check billing and the Blueprint auto-sync setting separately in Render.
+
+Run this on demand. HTTP requests wake sleeping services and consume free hours. The health checks run in parallel and allow up to 90 seconds for startup. No application key is required. The quick and full test suites use offline fixtures and never wake the demos.
+
+### Paid services with persistent disks
+
+[`render.yaml`](../render.yaml) creates **two paid web services** with separate 1 GB persistent disks in Frankfurt. Each has one 0.5 CPU, 512 MB instance and a Render-managed HTTPS hostname. Review [Render pricing](https://render.com/pricing), bandwidth, build usage and the workspace plan before applying.
 
 1. In Render, create a Blueprint from the branch containing these changes. Confirm the two requested services, disks, region and monthly total. Automatic code deploys are off.
 2. Confirm `/health` on both HTTPS URLs. Retrieve the generated SaaS `ANVIL_BOOTSTRAP_KEY` in the private Render environment settings. Validate it in the compiler and test verification and compilation. Never copy a key into Git, logs or support tickets.
@@ -346,7 +370,7 @@ Both commands use the same image. Supply the two independent random secrets thro
 | `RUST_LOG` | `info` | Log level (`trace`, `debug`, `info`, `warn`, `error`) |
 | `ANVIL_BOOTSTRAP_KEY` | unset | First SaaS key for an empty database. Use at least 32 random visible ASCII characters |
 | `ANVIL_DEMO_INSTRUMENTATION` | unset | Set to 1 only for local synthetic events and demo provenance on loopback |
-| `ANVIL_CHECKOUT_DISABLED` | unset | Set to 1 to run the portal without accepting purchases. The Render Blueprint sets this to 1 |
+| `ANVIL_CHECKOUT_DISABLED` | unset | Set to 1 to run the portal without accepting purchases. Both Render Blueprints set this to 1 |
 | `ANVIL_STRIPE_LIVE` | 0 | Test keys only unless explicitly set to 1 with matching live credentials |
 | `ANVIL_MARKET_ORIGIN` | `RENDER_EXTERNAL_URL` | Canonical HTTPS return origin without a path |
 | `ANVIL_MARKET_DB` | none | Persistent local path for the market ledger, required with Stripe |
