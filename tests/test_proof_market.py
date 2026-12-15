@@ -135,6 +135,8 @@ class Oracle:
         self.base_url = f"http://127.0.0.1:{self.port}"
 
         env = os.environ.copy()
+        for name in ("STRIPE_API_KEY", "ANVIL_CHECKOUT_DISABLED", "ANVIL_MARKET_DB"):
+            env.pop(name, None)
         env["ANVIL_BIN"] = anvil_bin
         env["PROOF_MARKET_ADDR"] = f"127.0.0.1:{self.port}"
         for key, value in self.extra_env.items():
@@ -186,9 +188,9 @@ def post_json(base_url, payload):
     return post_raw(base_url, data, "application/json")
 
 
-def post_raw(base_url, data, content_type):
+def post_raw(base_url, data, content_type, path="/v1/prove"):
     req = urllib.request.Request(
-        f"{base_url}/v1/prove",
+        f"{base_url}{path}",
         data=data,
         headers={"Content-Type": content_type},
     )
@@ -307,7 +309,19 @@ def run_mock_disabled_path():
     with Oracle({
         "ANVIL_CERTIFICATE_SECRET": "ci-proof-market-secret",
         "ANVIL_ALLOW_MOCK_PAYMENT": None,
+        "ANVIL_CHECKOUT_DISABLED": "1",
     }) as oracle:
+        with urllib.request.urlopen(f"{oracle.base_url}/v1/config", timeout=5) as response:
+            config = json.load(response)
+        if config != {"mode": "unavailable", "amount_cents": None, "currency": None, "livemode": False}:
+            raise AssertionError("Closed market must not advertise a price or accept payments")
+        data = json.dumps({
+            "client_id": "sample", "request_id": "sample-request-1234", "source_code": SAFE_TRANSFER,
+        }).encode()
+        code, result = post_raw(oracle.base_url, data, "application/json", "/v1/checkout")
+        if code != 503 or "error" not in result:
+            raise AssertionError("Closed market accepted a checkout request")
+        print("PASS checkout closed with no price")
         http_status, result = post_json(oracle.base_url, {
             "client_id": "cortex_client_001",
             "payment_mode": "mock",

@@ -3,10 +3,6 @@ use sqlx::sqlite::SqlitePool;
 use uuid::Uuid;
 
 pub async fn initialize_ledger_table(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    sqlx::query("DROP TABLE IF EXISTS traceability_ledger")
-        .execute(pool)
-        .await?;
-
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS traceability_ledger (
             event_id TEXT PRIMARY KEY,
@@ -105,4 +101,30 @@ pub async fn get_ledger_event(
     });
 
     Ok(record)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn initializing_the_ledger_again_preserves_existing_events() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        initialize_ledger_table(&pool).await.unwrap();
+        let event = append_ledger_event(
+            &pool,
+            "uptime".into(),
+            1.0,
+            None,
+            "clock".into(),
+            "src".into(),
+            "read".into(),
+            "out".into(),
+        )
+        .await
+        .unwrap();
+        initialize_ledger_table(&pool).await.unwrap();
+        let saved = get_ledger_event(&pool, "uptime").await.unwrap().unwrap();
+        assert_eq!(saved.event_id, event.event_id);
+    }
 }

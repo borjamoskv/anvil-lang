@@ -17,6 +17,7 @@ use tracing::{Instrument, error, info, info_span};
 use crate::core::parser;
 use crate::core::typechecker;
 use crate::engine::codegen;
+use crate::engine::exergy;
 use crate::engine::verifier;
 use sqlx::sqlite::SqlitePool;
 
@@ -44,21 +45,14 @@ pub struct VerifyResponse {
 }
 
 pub async fn start_server(port: u16) {
-    let db_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite:anvil.db".to_string());
-    let pool = SqlitePool::connect(&db_url)
+    let bootstrap = std::env::var("ANVIL_BOOTSTRAP_KEY").ok();
+    let pool = exergy::connect(bootstrap.as_deref())
         .await
-        .expect("Failed to connect to database");
-    let _ = sqlx::query(
-        "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL;",
-    )
-    .execute(&pool)
-    .await;
+        .expect("Failed to initialize key database");
 
     crate::evidence::store::initialize_ledger_table(&pool)
         .await
         .expect("Failed to initialize traceability ledger table");
-
-    crate::evidence::instrumentation::start_instrumentation_loop(pool.clone());
 
     // Initialize Prometheus metrics exporter on the same server
     let builder = metrics_exporter_prometheus::PrometheusBuilder::new();
@@ -71,27 +65,26 @@ pub async fn start_server(port: u16) {
         metrics: handle,
     };
 
-    use tower_http::cors::{Any, CorsLayer};
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
-
-    let app = Router::new()
+    let mut app = Router::new()
         .route("/", get(serve_portal))
         .route("/health", get(health_check))
         .route("/v1/verify", post(verify_contract))
         .route("/v1/build", post(build_contract))
         .route("/v1/auth/validate", post(validate_key))
-        .route(
+        .route("/metrics", get(metrics_handler));
+
+    let host = if std::env::var("ANVIL_DEMO_INSTRUMENTATION").as_deref() == Ok("1") {
+        crate::evidence::instrumentation::start_instrumentation_loop(state.pool.clone());
+        app = app.route(
             "/api/provenance/:metric_id",
             get(crate::evidence::api::get_provenance),
-        )
-        .route("/metrics", get(metrics_handler))
-        .layer(cors)
-        .with_state(state);
-
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+        );
+        [127, 0, 0, 1]
+    } else {
+        [0, 0, 0, 0]
+    };
+    let app = app.with_state(state);
+    let addr = SocketAddr::from((host, port));
     info!(port = port, addr = %addr, "Anvil Proof Market SaaS starting");
     eprintln!("  🚀 Anvil Proof Market SaaS running on http://{}", addr);
     eprintln!("  📊 Prometheus metrics at http://{}/metrics", addr);
@@ -229,7 +222,7 @@ async fn verify_contract(
         Err(e) => {
             counter!("anvil_verify_result", "status" => "rejected", "reason" => "invalid_json")
                 .increment(1);
-            error!(error = %e, "Invalid JSON in verification request");
+            error!("Invalid JSON in verification request");
             return (
                 StatusCode::BAD_REQUEST,
                 Json(VerifyResponse {
@@ -276,7 +269,7 @@ async fn verify_contract(
             Err(e) => {
                 counter!("anvil_verify_result", "status" => "rejected", "reason" => "parse_error").increment(1);
                 histogram!("anvil_verify_duration_seconds").record(start.elapsed().as_secs_f64());
-                error!(error = %e, "Parse error in verification request");
+                error!("Parse error in verification request");
                 return (StatusCode::UNPROCESSABLE_ENTITY, Json(VerifyResponse {
                     status: "REJECTED".to_string(),
                     message: format!("Parse Error: {}", e),
@@ -321,7 +314,7 @@ async fn verify_contract(
                 if let Some(detail) = z3_exhaustion_detail(&results) {
                 counter!("anvil_verify_result", "status" => "rejected", "reason" => "z3_resource_exhausted").increment(1);
                 histogram!("anvil_verify_duration_seconds").record(start.elapsed().as_secs_f64());
-                error!(detail = %detail, "Verification exhausted Z3 resources");
+                error!("Verification exhausted Z3 resources");
                 return (StatusCode::GATEWAY_TIMEOUT, Json(VerifyResponse {
                     status: "Z3_RESOURCE_EXHAUSTED".to_string(),
                     message: format!("Z3 exhausted its solver limit before completing verification. No certificate was issued. {}", detail),
@@ -427,14 +420,7 @@ async fn validate_key(
     State(state): State<AppState>,
     Json(payload): Json<AuthRequest>,
 ) -> impl IntoResponse {
-    let result = sqlx::query_as::<_, (String, Option<String>)>(
-        "SELECT owner_id, tier FROM exergy_keys WHERE key_id = ? AND status = 'ACTIVE'",
-    )
-    .bind(&payload.key)
-    .fetch_optional(&state.pool)
-    .await;
-
-    match result {
+    match exergy::lookup(&state.pool, payload.key.trim()).await {
         Ok(Some((owner_id, tier))) => Json(AuthResponse {
             valid: true,
             owner: Some(owner_id),
@@ -463,13 +449,7 @@ async fn validate_key(
 }
 
 pub async fn check_key_validity(pool: &SqlitePool, key: &str) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar::<_, String>(
-        "SELECT status FROM exergy_keys WHERE key_id = ? AND status = 'ACTIVE'",
-    )
-    .bind(key)
-    .fetch_optional(pool)
-    .await
-    .map(|r| r.is_some())
+    Ok(exergy::lookup(pool, key).await?.is_some())
 }
 
 #[derive(Deserialize)]
@@ -562,7 +542,7 @@ async fn build_contract(
         Err(e) => {
             counter!("anvil_build_result", "status" => "rejected", "reason" => "invalid_json")
                 .increment(1);
-            error!(error = %e, "Invalid JSON in build request");
+            error!("Invalid JSON in build request");
             return (
                 StatusCode::BAD_REQUEST,
                 Json(BuildContractResponse {
@@ -608,7 +588,7 @@ async fn build_contract(
             Ok(p) => p,
             Err(e) => {
                 counter!("anvil_build_result", "status" => "rejected", "reason" => "parse_error").increment(1);
-                error!(error = %e, "Parse error in build request");
+                error!("Parse error in build request");
                 return (StatusCode::UNPROCESSABLE_ENTITY, Json(BuildContractResponse {
                     status: "REJECTED".to_string(),
                     message: format!("Parse Error: {}", e),

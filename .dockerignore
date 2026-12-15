@@ -1,4 +1,10 @@
-target/
-.git/
-.venv*/
-tmp/
+**
+!Cargo.toml
+!Cargo.lock
+!src/**/*.rs
+!src/core/grammar.pest
+!frontend/index.html
+!services/proof-market/Cargo.toml
+!services/proof-market/Cargo.lock
+!services/proof-market/src/**/*.rs
+!services/web/index.html

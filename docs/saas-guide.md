@@ -6,8 +6,9 @@ The Anvil Proof Market is an HTTP API that accepts Anvil source code, verifies i
 
 ```bash
 # Start the server
-sqlite3 anvil.db 'CREATE TABLE IF NOT EXISTS exergy_keys (key_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, tier TEXT DEFAULT "SOVEREIGN", status TEXT DEFAULT "ACTIVE")'
-anvil keys add --key "$ANVIL_EXERGY_KEY" --owner local-dev
+# On first startup SQLite and the key table are created automatically.
+# Save the generated key when prompted and use it for ANVIL_EXERGY_KEY.
+anvil keys add --owner local-dev
 anvil saas --port 3000
 
 # In another terminal, submit code for verification
@@ -44,17 +45,24 @@ ANVIL_ALLOW_MOCK_PAYMENT=1 \
 cargo run
 ```
 
-For Stripe mode, omit `ANVIL_ALLOW_MOCK_PAYMENT` and provide a paid Checkout session from your Stripe test/live account:
+## Proof Market and Stripe Checkout
 
-```bash
-cd services/proof-market
-ANVIL_BIN="$ANVIL_BIN" \
-ANVIL_CERTIFICATE_SECRET="$ANVIL_CERTIFICATE_SECRET" \
-STRIPE_API_KEY="$STRIPE_API_KEY" \
-cargo run
-```
+The [Render Blueprint](../render.yaml) starts with checkout disabled. In this state the portal and health endpoint work, `GET /v1/config` reports `mode: "unavailable"` with no amount or currency, and `POST /v1/checkout` returns 503. Mock proof requests are rejected. There is no default price.
 
-`/v1/prove` accepts:
+To test Stripe, first choose a price and currency. Configure the market service only. Keep `ANVIL_STRIPE_LIVE=0`, provide a Stripe test secret in the hosting provider's secret settings, and set the variables in the table below. Set `ANVIL_CHECKOUT_DISABLED=0` in the Blueprint only when the service is ready to accept test orders. Restart and check that the portal shows **Stripe test**, the exact price and the correct currency before submitting anything. Never set `ANVIL_ALLOW_MOCK_PAYMENT` in a hosted service.
+
+### Purchase and redemption
+
+1. Read `GET /v1/config` for `mode`, `livemode`, `amount_cents` and `currency`. The two-decimal currencies currently supported are EUR, USD and GBP.
+2. Send JSON to `POST /v1/checkout` with `client_id`, `request_id` and `source_code`. Generate random UUIDs for the first two fields. Reuse the same request ID only for retries of that purchase. The server sets the price and return URLs, limits creation to 30 sessions per minute per process and sends a SHA-256 digest of the source to Stripe. It returns `url` and `session_id`.
+3. Open the hosted Checkout URL in the same tab. After the customer returns, the portal calls `POST /v1/prove` with the original client ID, exact source and `stripe_session_id`. The server retrieves the session directly from Stripe. It checks the mode, completed payment, product, amount, currency, customer reference and source digest. A redirect alone cannot authorize a proof. Sessions created outside this flow do not include the required product and source metadata.
+4. One confirmed payment buys one verification attempt, including a rejected proof. The result is recorded in SQLite before delivery. Identical retries return the saved result, even after restart. An in-progress reservation returns 409. On transient errors retry the same paid request. Expired worker reservations can be reclaimed after at least 60 seconds.
+
+The browser keeps the pending source and payment references in session storage until a final result or explicit discard. Keep the tab open. Fulfillment is on demand. No webhook runs the proof when a buyer leaves Checkout without returning. A buyer who loses that tab needs help recovering the session and must supply the original source. Resolve outstanding sessions before changing the price or rotating the market origin. The ledger contains hashed identifiers and the final response, whose diagnostics may include source excerpts. Protect the disk and backups accordingly.
+
+### Local tests
+
+The existing local demo still accepts this body at `POST /v1/prove`:
 
 ```json
 {
@@ -64,7 +72,15 @@ cargo run
 }
 ```
 
-For Stripe mode, omit `payment_mode` or set it to `"stripe"` and send `"stripe_session_id": "cs_test_..."` or `"cs_live_..."`. The Checkout Session must have `payment_status=paid` and either `client_reference_id` or `metadata.client_id` matching the request `client_id`. `ANVIL_STRIPE_EXPECTED_AMOUNT_CENTS` and `ANVIL_STRIPE_EXPECTED_CURRENCY` are required in Stripe mode so price/currency checks fail closed.
+Test the payment protocol against an isolated HTTP fixture and run the real Anvil CLI. This does not contact Stripe.
+
+```bash
+cargo build --locked --bin anvil
+export ANVIL_BIN="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"] + "/debug/anvil")')"
+cargo test --locked --manifest-path services/proof-market/Cargo.toml -- --include-ignored
+python3 tests/test_proof_market.py
+python3 tests/test_proof_market_ui.py  # Playwright and Chromium
+```
 
 ## API Reference
 
@@ -124,7 +140,7 @@ Requests must use `Content-Type: application/json`.
 
 ### `GET /`
 
-Serves the Proof Market web portal (HTML frontend).
+Serves the compiler portal. The independent market process serves its own Checkout page at the same path on its own host.
 
 ### `GET /metrics`
 
@@ -297,48 +313,29 @@ RUST_LOG=debug anvil saas --port 3000
 RUST_LOG=info anvil saas --port 3000
 ```
 
-## Docker Deployment
+## Deploy both services to Render
 
-### Dockerfile
+The repository includes one [Dockerfile](../Dockerfile) and a [Render Blueprint](../render.yaml). The Blueprint creates **two paid web services** with separate 1 GB persistent disks in Frankfurt. Each has one 0.5 CPU, 512 MB instance and a Render-managed HTTPS hostname. Review [Render pricing](https://render.com/pricing), bandwidth, build usage and the workspace plan before applying. Free web services cannot persist SQLite across deploys.
 
-```dockerfile
-FROM rust:1.94-bookworm AS builder
+1. In Render, create a Blueprint from the branch containing these changes. Confirm the two requested services, disks, region and monthly total. Automatic code deploys are off.
+2. Confirm `/health` on both HTTPS URLs. Retrieve the generated SaaS `ANVIL_BOOTSTRAP_KEY` in the private Render environment settings. Validate it in the compiler and test verification and compilation. Never copy a key into Git, logs or support tickets.
+3. Check that the market shows checkout unavailable. Its generated certificate secret belongs only to that service. Keep the market closed until a price is selected. When enabling test Checkout, the default origin comes from Render's `RENDER_EXTERNAL_URL`.
+4. Restart each service and check the same key and the market configuration again. A new Render disk starts empty. Existing Mac data is not synchronized. Use SQLite's online backup API for consistent copies of live databases and test recovery separately.
 
-RUN apt-get update && apt-get install -y libz3-dev pkg-config
+The compiler seeds its bootstrap key only on an empty key table. Use `anvil keys add --owner NAME` in the SaaS service shell for a new key, save it once, then revoke the old fingerprint with `anvil keys revoke FINGERPRINT`. Changing the bootstrap variable cannot reactivate a revoked key. Existing plaintext records remain compatible until rotated.
 
-WORKDIR /app
-COPY . .
-RUN cargo build --release
+Use a single replica per SQLite disk. Expect a short interruption during deploys. For rollback, retain the disks and restore the previous image and matching configuration. Back up the ledgers before any schema change. Do not reuse an old payment ledger snapshot without reconciling intervening orders against Stripe. Larger workloads need separate capacity testing.
 
-FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y libz3-dev ca-certificates curl && rm -rf /var/lib/apt/lists/*
-
-COPY --from=builder /app/target/release/anvil /usr/local/bin/anvil
-
-EXPOSE 4242
-CMD ["anvil", "saas", "--port", "4242"]
-```
-
-### Build & Run
+### Local container check
 
 ```bash
-docker build -t anvil-proof-market .
-docker run -p 4242:4242 anvil-proof-market
+docker build -t anvil .
+docker run --rm -p 127.0.0.1:4242:4242 -v anvil-saas-data:/data -e ANVIL_BOOTSTRAP_KEY anvil
+# In another terminal
+docker run --rm -p 127.0.0.1:8000:8000 -v anvil-market-data:/data -e ANVIL_CHECKOUT_DISABLED=1 -e ANVIL_CERTIFICATE_SECRET anvil proof-market
 ```
 
-### Docker Compose
-
-```yaml
-services:
-  anvil:
-    build: .
-    ports:
-      - "4242:4242"
-    environment:
-      - RUST_LOG=info
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:4242/health"]
-```
+Both commands use the same image. Supply the two independent random secrets through the calling environment. The containers run as UID 10001, which must be able to write to `/data`.
 
 ## Production Configuration
 
@@ -347,6 +344,13 @@ services:
 | Variable | Default | Description |
 |---|---|---|
 | `RUST_LOG` | `info` | Log level (`trace`, `debug`, `info`, `warn`, `error`) |
+| `ANVIL_BOOTSTRAP_KEY` | unset | First SaaS key for an empty database. Use at least 32 random visible ASCII characters |
+| `ANVIL_DEMO_INSTRUMENTATION` | unset | Set to 1 only for local synthetic events and demo provenance on loopback |
+| `ANVIL_CHECKOUT_DISABLED` | unset | Set to 1 to run the portal without accepting purchases. The Render Blueprint sets this to 1 |
+| `ANVIL_STRIPE_LIVE` | 0 | Test keys only unless explicitly set to 1 with matching live credentials |
+| `ANVIL_MARKET_ORIGIN` | `RENDER_EXTERNAL_URL` | Canonical HTTPS return origin without a path |
+| `ANVIL_MARKET_DB` | none | Persistent local path for the market ledger, required with Stripe |
+| `ANVIL_SOLVER_TIMEOUT_MS` | 5000 | Timeout per Z3 check, bounded overall by the process timeout |
 | `DATABASE_URL` | `sqlite:anvil.db` | SQLite database used to validate active `x-exergy-key` values |
 | `--port` | `3000` | SaaS server port flag |
 | `ANVIL_BIN` | auto-detected | Explicit `anvil` binary path used by `/v1/prove` sidecars |
@@ -357,10 +361,10 @@ services:
 | `ANVIL_MAX_CONCURRENT_PROOFS` | `2` | Maximum concurrent `/v1/prove` subprocesses |
 | `ANVIL_QUEUE_TIMEOUT_SECS` | `5` | Maximum time a `/v1/prove` request waits for proof execution capacity before returning `PROOF_QUEUE_FULL` |
 | `ANVIL_STRIPE_TIMEOUT_SECS` | `10` | Stripe API timeout for `/v1/prove` sidecars |
-| `STRIPE_API_KEY` | none | Required by `/v1/prove` proof-market sidecars to verify Checkout sessions |
+| `STRIPE_API_KEY` | none | Server-side Stripe key with permission to create and retrieve Checkout sessions |
 | `ANVIL_STRIPE_EXPECTED_AMOUNT_CENTS` | none | Required exact Checkout Session amount guard in Stripe mode |
 | `ANVIL_STRIPE_EXPECTED_CURRENCY` | none | Required exact Checkout Session currency guard in Stripe mode |
-| `ANVIL_CERTIFICATE_SECRET` | none | Required by `/v1/prove` proof-market sidecars before issuing certificate hashes |
+| `ANVIL_CERTIFICATE_SECRET` | none | Required for certificates. Use at least 32 random bytes with Stripe |
 | `ANVIL_ALLOW_MOCK_PAYMENT` | unset | Enables local-only mock payment mode for the standalone `services/proof-market` page |
 | `ANVIL_ALLOW_LEGACY_ANVIL_OUTPUT` | unset | Allows old non-JSON `anvil check` output; leave unset in production so certificates require structured JSON |
 

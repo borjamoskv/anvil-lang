@@ -40,7 +40,7 @@ pub async fn get_provenance(
         metric_id: event.metric_id,
         value: event.metric_value,
         provenance: ProvenanceInfo {
-            level: "C5_REAL".to_string(),
+            level: "DEMO".to_string(),
             source: ProvenanceSource {
                 registry_id: event.source_type,
             },
@@ -55,7 +55,7 @@ pub async fn get_provenance(
         },
         data_origin: DataOrigin {
             ledger: true,
-            mock: false,
+            mock: true,
             replay: false,
         },
     };

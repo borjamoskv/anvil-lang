@@ -1,20 +1,25 @@
+mod checkout;
+mod ledger;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::{
     body::{to_bytes, Body},
     http::{header, Request, StatusCode},
-    response::{Html, IntoResponse},
+    response::Html,
     routing::{get, post},
     Json, Router,
 };
+use checkout::Market;
+use ledger::Claim;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::env;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tempfile::NamedTempFile;
@@ -39,7 +44,7 @@ struct ProveRequest {
     source_code: String,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 struct ProveResponse {
     status: String,
     execution_time_ms: f64,
@@ -110,73 +115,30 @@ async fn main() {
     println!("🐍 [ANVIL] CORTEX-Persist: Proof Market Oracle (Axum/Rust)");
     println!("==========================================================");
     let bind_addr = env::var("PROOF_MARKET_ADDR").unwrap_or_else(|_| "127.0.0.1:8000".to_string());
-    if mock_payment_enabled() && !mock_payment_allowed_on_bind(&bind_addr) {
-        eprintln!(
-            "Refusing to start with ANVIL_ALLOW_MOCK_PAYMENT=1 on non-loopback bind address {bind_addr}. Use Stripe mode for exposed deployments."
-        );
-        std::process::exit(1);
-    }
-    println!(
-        "[C5-REAL] Inicializando oráculo criptográfico en {}",
-        bind_addr
-    );
+    let market = Market::from_env(mock_payment_allowed_on_bind(&bind_addr)).unwrap_or_else(|e| {
+        eprintln!("Invalid market configuration: {e}");
+        std::process::exit(1)
+    });
+    let listener = tokio::net::TcpListener::bind(&bind_addr).await.unwrap();
+    axum::serve(listener, routes(market)).await.unwrap();
+}
 
-    let app = Router::new()
+fn routes(market: Market) -> Router {
+    Router::new()
         .route(
             "/health",
             get(|| async { "Proof Market API is active (C5-REAL)" }),
         )
         .route("/", get(serve_portal))
-        .route("/v1/prove", post(prove_handler));
-
-    let listener = tokio::net::TcpListener::bind(&bind_addr).await.unwrap();
-    axum::serve(listener, app).await.unwrap();
+        .route("/v1/config", get(checkout::config))
+        .route("/v1/checkout", post(checkout::create_checkout))
+        .route("/v1/prove", post(prove_handler))
+        .layer(DefaultBodyLimit::max(MAX_JSON_BODY_BYTES))
+        .with_state(market)
 }
 
 async fn serve_portal() -> Html<&'static str> {
     Html(include_str!("../../web/index.html"))
-}
-
-async fn fetch_stripe_session(session_id: &str) -> Result<Option<StripeSessionResponse>, String> {
-    let api_key = env::var("STRIPE_API_KEY")
-        .map_err(|_| "STRIPE_API_KEY is required to verify Stripe checkout sessions".to_string())?;
-
-    let stripe_timeout = Duration::from_secs(
-        env_u64("ANVIL_STRIPE_TIMEOUT_SECS", DEFAULT_STRIPE_TIMEOUT_SECS).max(1),
-    );
-    let client = reqwest::Client::builder()
-        .timeout(stripe_timeout)
-        .build()
-        .map_err(|e| format!("Stripe HTTP client error: {}", e))?;
-    let res = client
-        .get(format!(
-            "https://api.stripe.com/v1/checkout/sessions/{}",
-            session_id
-        ))
-        .basic_auth(&api_key, Some(""))
-        .send()
-        .await;
-
-    match res {
-        Ok(response) => {
-            let status = response.status();
-            if status.is_success() {
-                let json = response
-                    .json::<StripeSessionResponse>()
-                    .await
-                    .map_err(|e| format!("Stripe API response parse error: {}", e))?;
-                return Ok(Some(json));
-            }
-            if matches!(status.as_u16(), 401 | 403) {
-                return Err(format!("Stripe API rejected STRIPE_API_KEY ({})", status));
-            }
-            if matches!(status.as_u16(), 400 | 404) {
-                return Ok(None);
-            }
-            Err(format!("Stripe API returned {}", status))
-        }
-        Err(e) => Err(format!("Stripe API Error: {}", e)),
-    }
 }
 
 #[cfg(test)]
@@ -184,7 +146,7 @@ mod tests {
     use super::*;
     use std::sync::Mutex as StdMutex;
 
-    static ENV_LOCK: StdMutex<()> = StdMutex::new(());
+    pub(super) static ENV_LOCK: StdMutex<()> = StdMutex::new(());
 
     fn paid_session_for(client_id: &str) -> StripeSessionResponse {
         let mut metadata = HashMap::new();
@@ -199,14 +161,14 @@ mod tests {
         }
     }
 
-    fn restore_env(name: &str, previous: Option<String>) {
+    pub(super) fn restore_env(name: &str, previous: Option<String>) {
         match previous {
             Some(value) => env::set_var(name, value),
             None => env::remove_var(name),
         }
     }
 
-    fn with_pricing_env<T>(f: impl FnOnce() -> T) -> T {
+    pub(super) fn with_pricing_env<T>(f: impl FnOnce() -> T) -> T {
         let old_amount = env::var("ANVIL_STRIPE_EXPECTED_AMOUNT_CENTS").ok();
         let old_currency = env::var("ANVIL_STRIPE_EXPECTED_CURRENCY").ok();
         env::set_var("ANVIL_STRIPE_EXPECTED_AMOUNT_CENTS", "500");
@@ -309,19 +271,6 @@ mod tests {
         assert!(!valid_stripe_session_id("cs_test/abc"));
         assert!(!valid_stripe_session_id("cs_test abc"));
         assert!(!valid_stripe_session_id("cs_test_é"));
-    }
-
-    #[test]
-    fn reserve_stripe_session_rejects_reuse() {
-        let unique = format!(
-            "cs_test_reuse_{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        assert!(reserve_stripe_session(&unique));
-        assert!(!reserve_stripe_session(&unique));
     }
 
     #[test]
@@ -443,12 +392,7 @@ fn validate_stripe_session_details(
         return Err(error);
     }
 
-    let expected_amount = env_i64("ANVIL_STRIPE_EXPECTED_AMOUNT_CENTS")?.ok_or_else(|| {
-        "ANVIL_STRIPE_EXPECTED_AMOUNT_CENTS is required in Stripe mode.".to_string()
-    })?;
-    if expected_amount <= 0 {
-        return Err("ANVIL_STRIPE_EXPECTED_AMOUNT_CENTS must be greater than zero.".to_string());
-    }
+    let (expected_amount, expected_currency) = pricing()?;
     if session.amount_total != Some(expected_amount) {
         return Err(format!(
             "Stripe session amount_total does not match expected amount: {:?} != {}",
@@ -456,11 +400,6 @@ fn validate_stripe_session_details(
         ));
     }
 
-    let expected_currency = env::var("ANVIL_STRIPE_EXPECTED_CURRENCY")
-        .ok()
-        .map(|value| value.trim().to_ascii_lowercase())
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "ANVIL_STRIPE_EXPECTED_CURRENCY is required in Stripe mode.".to_string())?;
     if session.currency.as_deref().map(str::to_ascii_lowercase) != Some(expected_currency.clone()) {
         return Err(format!(
             "Stripe session currency does not match expected currency: {:?} != {}",
@@ -471,22 +410,27 @@ fn validate_stripe_session_details(
     Ok(())
 }
 
+fn pricing() -> Result<(i64, String), String> {
+    let expected_amount = env_i64("ANVIL_STRIPE_EXPECTED_AMOUNT_CENTS")?.ok_or_else(|| {
+        "ANVIL_STRIPE_EXPECTED_AMOUNT_CENTS is required in Stripe mode.".to_string()
+    })?;
+    if expected_amount <= 0 {
+        return Err("ANVIL_STRIPE_EXPECTED_AMOUNT_CENTS must be greater than zero.".to_string());
+    }
+    let expected_currency = env::var("ANVIL_STRIPE_EXPECTED_CURRENCY")
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "ANVIL_STRIPE_EXPECTED_CURRENCY is required in Stripe mode.".to_string())?;
+    Ok((expected_amount, expected_currency))
+}
+
 fn valid_stripe_session_id(session_id: &str) -> bool {
     (session_id.starts_with("cs_test_") || session_id.starts_with("cs_live_"))
         && (9..=255).contains(&session_id.len())
         && session_id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-}
-
-fn reserve_stripe_session(session_id: &str) -> bool {
-    static CONSUMED_STRIPE_SESSIONS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    let sessions = CONSUMED_STRIPE_SESSIONS.get_or_init(|| Mutex::new(HashSet::new()));
-    let Ok(mut sessions) = sessions.lock() else {
-        return false;
-    };
-
-    sessions.insert(session_id.to_string())
 }
 
 fn mock_payment_enabled() -> bool {
@@ -694,17 +638,29 @@ fn run_anvil_check_process_once(
     let stderr_reader = stderr_file.try_clone().map_err(AnvilProcessError::Io)?;
 
     let mut command = Command::new(cmd_path);
+    for key in [
+        "ANVIL_CERTIFICATE_SECRET",
+        "STRIPE_API_KEY",
+        "ANVIL_BOOTSTRAP_KEY",
+    ] {
+        command.env_remove(key);
+    }
     command.arg("check");
     if json_output {
         command.arg("--json");
+        if let Ok(timeout) = env::var("ANVIL_SOLVER_TIMEOUT_MS") {
+            command.arg("--timeout").arg(timeout);
+        }
     }
     command
         .arg(temp_path)
-        .current_dir(workspace_root)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));
 
+    if !cmd_path.is_absolute() {
+        command.current_dir(workspace_root);
+    }
     configure_process_group(&mut command);
     apply_memory_limit(&mut command, limits.memory_bytes);
 
@@ -1063,7 +1019,21 @@ fn resource_exhaustion_message(output: &ProcessOutput, limits: ProcessLimits) ->
     None
 }
 
-async fn prove_handler(request: Request<Body>) -> impl IntoResponse {
+type Reply = (StatusCode, Json<ProveResponse>);
+
+fn failure(code: StatusCode, status: &str, detail: &str) -> Reply {
+    (
+        code,
+        Json(ProveResponse {
+            status: status.into(),
+            execution_time_ms: 0.0,
+            certificate_hash: None,
+            z3_output: detail.into(),
+        }),
+    )
+}
+
+async fn prove_handler(State(market): State<Market>, request: Request<Body>) -> Reply {
     let start_time = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -1165,78 +1135,52 @@ async fn prove_handler(request: Request<Body>) -> impl IntoResponse {
         }
     };
 
-    let mut paid_stripe_session = None;
-
-    if wants_mock_payment(&payload) {
-        if !mock_payment_enabled() {
-            return (
+    let payment = if wants_mock_payment(&payload) {
+        if !matches!(market, Market::Mock) {
+            return failure(
                 StatusCode::FORBIDDEN,
-                Json(ProveResponse {
-                    status: "MOCK_PAYMENT_DISABLED".to_string(),
-                    execution_time_ms: 0.0,
-                    certificate_hash: None,
-                    z3_output:
-                        "Mock payment is disabled. Set ANVIL_ALLOW_MOCK_PAYMENT=1 for local demos."
-                            .to_string(),
-                }),
+                "MOCK_PAYMENT_DISABLED",
+                "Mock payment is disabled.",
             );
         }
+        None
     } else {
-        let stripe_session_id = match payload.stripe_session_id.as_deref() {
-            Some(session_id) if valid_stripe_session_id(session_id) => session_id,
-            _ => {
-                return (
-                    StatusCode::PAYMENT_REQUIRED,
-                    Json(ProveResponse {
-                        status: "REJECTED".to_string(),
-                        execution_time_ms: 0.0,
-                        certificate_hash: None,
-                        z3_output: "Invalid Stripe Session. Exergy requires capital.".to_string(),
-                    }),
-                );
-            }
+        let Some(id) = payload
+            .stripe_session_id
+            .as_deref()
+            .filter(|id| valid_stripe_session_id(id))
+        else {
+            return failure(
+                StatusCode::PAYMENT_REQUIRED,
+                "REJECTED",
+                "A Stripe Checkout session is required.",
+            );
         };
-
-        match fetch_stripe_session(stripe_session_id).await {
-            Ok(Some(session)) => {
-                if let Err(e) = validate_stripe_session_details(&session, &payload.client_id) {
-                    return (
-                        StatusCode::PAYMENT_REQUIRED,
-                        Json(ProveResponse {
-                            status: "PAYMENT_REJECTED".to_string(),
-                            execution_time_ms: 0.0,
-                            certificate_hash: None,
-                            z3_output: e,
-                        }),
-                    );
-                }
-            }
-            Ok(None) => {
-                return (
+        let Market::Stripe(stripe) = market else {
+            return failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "CHECKOUT_DISABLED",
+                "Checkout is unavailable.",
+            );
+        };
+        match stripe.paid(id, &payload).await {
+            Ok(true) => Some((stripe.ledger.clone(), id.to_owned())),
+            Ok(false) => {
+                return failure(
                     StatusCode::PAYMENT_REQUIRED,
-                    Json(ProveResponse {
-                        status: "PAYMENT_REJECTED".to_string(),
-                        execution_time_ms: 0.0,
-                        certificate_hash: None,
-                        z3_output: "Stripe session was not found.".to_string(),
-                    }),
-                );
+                    "PAYMENT_REJECTED",
+                    "Payment is not confirmed for this verification.",
+                )
             }
-            Err(e) => {
-                return (
+            Err(()) => {
+                return failure(
                     StatusCode::BAD_GATEWAY,
-                    Json(ProveResponse {
-                        status: "STRIPE_API_ERROR".to_string(),
-                        execution_time_ms: 0.0,
-                        certificate_hash: None,
-                        z3_output: e,
-                    }),
-                );
+                    "STRIPE_API_ERROR",
+                    "Payment verification is unavailable. Retry the same order.",
+                )
             }
         }
-
-        paid_stripe_session = Some(stripe_session_id.to_string());
-    }
+    };
 
     let mut temp_file = match NamedTempFile::new() {
         Ok(file) => file,
@@ -1311,40 +1255,90 @@ async fn prove_handler(request: Request<Body>) -> impl IntoResponse {
             }
         };
 
-    if let Some(stripe_session_id) = paid_stripe_session.as_deref() {
-        if !reserve_stripe_session(stripe_session_id) {
-            return (
-                StatusCode::CONFLICT,
-                Json(ProveResponse {
-                    status: "PAYMENT_SESSION_REUSED".to_string(),
-                    execution_time_ms: 0.0,
-                    certificate_hash: None,
-                    z3_output: "Stripe session has already been used for a proof attempt."
-                        .to_string(),
-                }),
-            );
+    // Keep the reservation, file and permit together even if the browser disconnects.
+    tokio::task::spawn_blocking(move || {
+        let _proof_permit = proof_permit;
+        let _source_file = temp_file;
+        let reservation = if let Some((db, id)) = payment {
+            match db.claim(&id, &payload.client_id, &payload.source_code) {
+                Ok(Claim::Acquired(token)) => Some((db, token)),
+                Ok(Claim::Pending) => {
+                    return failure(
+                        StatusCode::CONFLICT,
+                        "PAYMENT_PENDING",
+                        "Verification is in progress. Retry this order shortly.",
+                    )
+                }
+                Ok(Claim::Conflict) => {
+                    return failure(
+                        StatusCode::CONFLICT,
+                        "PAYMENT_SESSION_REUSED",
+                        "This checkout belongs to another request.",
+                    )
+                }
+                Ok(Claim::Complete(status, body)) => {
+                    return match (StatusCode::from_u16(status), serde_json::from_str(&body)) {
+                        (Ok(code), Ok(response)) => (code, Json(response)),
+                        _ => ledger_error(),
+                    };
+                }
+                Err(_) => return ledger_error(),
+            }
+        } else {
+            None
+        };
+
+        let cmd_path = anvil_binary_path();
+        let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let output = run_anvil_check_process(&cmd_path, &temp_path, &workspace_root, limits);
+        let response = proof_result(output, &payload, start_time, &certificate_secret, limits);
+        if let Some((db, token)) = reservation {
+            let saved = if response.0.is_success() {
+                let (_, Json(result)) = &response;
+                let body = serde_json::to_string(result).expect("Serializable proof result");
+                db.complete(&token, response.0.as_u16(), &body)
+            } else {
+                db.release(&token)
+            };
+            if saved.is_err() {
+                return ledger_error();
+            }
         }
-    }
+        response
+    })
+    .await
+    .unwrap_or_else(|_| {
+        failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "EXECUTION_ERROR",
+            "Verification task unavailable. Retry the same order.",
+        )
+    })
+}
 
-    let output = {
-        let temp_path = temp_path.clone();
-        tokio::task::spawn_blocking(move || {
-            let _proof_permit = proof_permit;
-            let cmd_path = anvil_binary_path();
-            let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-            run_anvil_check_process(&cmd_path, &temp_path, &workspace_root, limits)
-        })
-        .await
-    };
+fn ledger_error() -> Reply {
+    failure(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "LEDGER_UNAVAILABLE",
+        "Cannot confirm this result. Retry the same order later.",
+    )
+}
 
+fn proof_result(
+    output: Result<ProcessOutput, AnvilProcessError>,
+    payload: &ProveRequest,
+    start_time: u128,
+    certificate_secret: &str,
+    limits: ProcessLimits,
+) -> Reply {
     let exec_time = (SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
-        .as_millis()
-        - start_time) as f64;
+        .as_millis())
+    .saturating_sub(start_time) as f64;
 
     match output {
-        Ok(Ok(out)) => {
+        Ok(out) => {
             let combined = output_text(&out);
             let raw_combined = raw_output_text(&out);
 
@@ -1393,6 +1387,10 @@ async fn prove_handler(request: Request<Body>) -> impl IntoResponse {
                             z3_output: message,
                         }),
                     ),
+                    _ if !legacy_anvil_output_enabled() && !parse_check_json(&out).is_some_and(|report|
+                        matches!(report.status.as_deref(), Some("REJECTED" | "PARSE_ERROR" | "TYPE_ERROR"))
+                        && report.ok == Some(false)) => failure(StatusCode::BAD_GATEWAY,
+                            "EXECUTION_ERROR", "No conclusive verification report. Retry this order."),
                     _ => (
                         StatusCode::OK,
                         Json(ProveResponse {
@@ -1405,7 +1403,7 @@ async fn prove_handler(request: Request<Body>) -> impl IntoResponse {
                 }
             }
         }
-        Ok(Err(AnvilProcessError::TimedOut { timeout, output })) => (
+        Err(AnvilProcessError::TimedOut { timeout, output }) => (
             StatusCode::GATEWAY_TIMEOUT,
             Json(ProveResponse {
                 status: "Z3_RESOURCE_EXHAUSTED".to_string(),
@@ -1418,7 +1416,7 @@ async fn prove_handler(request: Request<Body>) -> impl IntoResponse {
                 ),
             }),
         ),
-        Ok(Err(AnvilProcessError::OutputLimitExceeded { output })) => (
+        Err(AnvilProcessError::OutputLimitExceeded { output }) => (
             StatusCode::PAYLOAD_TOO_LARGE,
             Json(ProveResponse {
                 status: "EXECUTION_ERROR".to_string(),
@@ -1430,7 +1428,7 @@ async fn prove_handler(request: Request<Body>) -> impl IntoResponse {
                 ),
             }),
         ),
-        Ok(Err(AnvilProcessError::Spawn { path, source })) => (
+        Err(AnvilProcessError::Spawn { path, source }) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ProveResponse {
                 status: "EXECUTION_ERROR".to_string(),
@@ -1443,22 +1441,13 @@ async fn prove_handler(request: Request<Body>) -> impl IntoResponse {
                 ),
             }),
         ),
-        Ok(Err(AnvilProcessError::Io(e))) => (
+        Err(AnvilProcessError::Io(e)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ProveResponse {
                 status: "EXECUTION_ERROR".to_string(),
                 execution_time_ms: exec_time,
                 certificate_hash: None,
                 z3_output: format!("Failed while supervising Z3 Engine process: {}", e),
-            }),
-        ),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ProveResponse {
-                status: "EXECUTION_ERROR".to_string(),
-                execution_time_ms: exec_time,
-                certificate_hash: None,
-                z3_output: format!("Z3 supervisor task failed: {}", e),
             }),
         ),
     }

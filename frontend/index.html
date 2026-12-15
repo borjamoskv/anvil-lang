@@ -470,25 +470,25 @@
 
 <nav>
     <div class="logo">ANVIL<span>+Z3</span></div>
-    <div class="nav-badge"><span class="status-dot"></span>ENGINE ONLINE</div>
+    <div class="nav-badge" role="status"><span class="status-dot" style="background: currentColor"></span><span id="engine-status">CONNECTING</span></div>
 </nav>
 
 <section class="hero">
     <div class="hero-label">Formal Verification as a Service</div>
     <h1>Trust doesn't<br><em>compile.</em></h1>
-    <p>Submit your smart contract invariants. Z3 either proves them mathematically or returns a counterexample. No ambiguity.</p>
+    <p>Check your contract invariants with Z3. Review the proof, a counterexample or an inconclusive result.</p>
 
     <div class="stats">
         <div class="stat">
-            <div class="stat-val" id="stat-total">13</div>
-            <div class="stat-label">Proofs Issued</div>
+            <div class="stat-val" id="stat-size">50 KiB</div>
+            <div class="stat-label">Source limit</div>
         </div>
         <div class="stat">
             <div class="stat-val">Z3</div>
             <div class="stat-label">SMT Solver</div>
         </div>
         <div class="stat">
-            <div class="stat-val">v0.6</div>
+            <div class="stat-val" id="engine-version">—</div>
             <div class="stat-label">Engine Version</div>
         </div>
         <div class="stat">
@@ -711,7 +711,7 @@
             <h2>Authorization</h2>
             <p style="margin-bottom: 1rem; font-size: 0.75rem;">Every verification request requires an active key.</p>
             <div style="display: flex; flex-direction: column; gap: 0.75rem;">
-                <input type="password" id="exergy-key" placeholder="x-exergy-key" aria-label="Exergy Key"
+                <input type="password" id="exergy-key" autocomplete="off" placeholder="Exergy Key" aria-label="Exergy Key"
                     style="background: var(--bg-3); border: 1px solid var(--border); color: var(--accent-light); padding: 0.6rem; font-family: var(--mono); font-size: 0.75rem; width: 100%; outline: none;">
                 <div style="display: flex; gap: 0.5rem;">
                     <button class="ex-btn" style="flex: 1; text-align: center;" onclick="validateCurrentKey()">Validate</button>
@@ -759,7 +759,7 @@
 </main>
 
 <footer>
-    <div class="footer-text">ANVIL v0.6.0 · BorjaMoskv × Antigravity · 2026</div>
+    <div class="footer-text">ANVIL · BorjaMoskv × Antigravity · 2026</div>
     <div class="footer-links">
         <a href="https://github.com/borjamoskv/anvil-lang" target="_blank">GitHub</a>
         <a href="/metrics">Metrics</a>
@@ -870,23 +870,6 @@ fn withdraw(balance: u64, amount: u64) -> u64
     const authStatus = document.getElementById('auth-status');
     const MAX_SOURCE_BYTES = 50 * 1024;
 
-    // Set default testkey
-    keyInput.value = 'testkey';
-
-    function safeGetItem(key) {
-        try {
-            return localStorage.getItem(key);
-        } catch {
-            return null;
-        }
-    }
-
-    function safeSetItem(key, value) {
-        try {
-            localStorage.setItem(key, value);
-        } catch {}
-    }
-
     function sourceByteLength() {
         return new TextEncoder().encode(textarea.value).length;
     }
@@ -960,14 +943,28 @@ fn withdraw(balance: u64, amount: u64) -> u64
     }
 
     async function loadStats() {
+        const status = document.getElementById('engine-status');
+        const dot = document.querySelector('.nav-badge .status-dot');
+        const version = document.getElementById('engine-version');
+        document.getElementById('stat-size').textContent = (MAX_SOURCE_BYTES / 1024) + ' KiB';
         try {
-            const r = await fetch('/health');
-            if (r.ok) {
-                document.getElementById('stat-total').textContent = '∞';
+            const response = await fetch('/health', { cache: 'no-store', signal: AbortSignal.timeout(10000) });
+            const info = await response.json();
+            if (response.ok && info.status === 'online' && info.version) {
+                status.textContent = 'ENGINE ONLINE';
+                dot.style.background = 'var(--green)';
+                version.textContent = 'v' + info.version;
+                return;
             }
-        } catch(e) {}
+        } catch (error) {
+            if (!(error instanceof TypeError || error instanceof SyntaxError || error instanceof DOMException)) throw error;
+        }
+        status.textContent = 'ENGINE UNAVAILABLE';
+        dot.style.background = 'var(--red)';
+        version.textContent = '—';
     }
     loadStats();
+    setInterval(loadStats, 60000);
 
     async function submitVerification() {
         const btn = document.getElementById('verify-btn');

@@ -1,0 +1,62 @@
+# Creating this Blueprint provisions two paid services and two persistent disks.
+# Render assigns the public HTTPS hostnames. Checkout stays closed at first launch.
+services:
+  - type: web
+    name: anvil-saas
+    runtime: docker
+    region: frankfurt
+    plan: 0.5c-512mb
+    numInstances: 1
+    autoDeployTrigger: 'off'
+    dockerCommand: anvil saas --port 4242
+    healthCheckPath: /health
+    disk:
+      name: saas-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: PORT
+        value: '4242'
+      - key: TOKIO_WORKER_THREADS
+        value: '1'
+      - key: DATABASE_URL
+        value: sqlite:///data/anvil.db?mode=rwc
+      - key: ANVIL_BOOTSTRAP_KEY
+        generateValue: true
+
+  - type: web
+    name: anvil-proof-market
+    runtime: docker
+    region: frankfurt
+    plan: 0.5c-512mb
+    numInstances: 1
+    autoDeployTrigger: 'off'
+    dockerCommand: proof-market
+    healthCheckPath: /health
+    disk:
+      name: market-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: PORT
+        value: '8000'
+      - key: PROOF_MARKET_ADDR
+        value: 0.0.0.0:8000
+      - key: ANVIL_MARKET_DB
+        value: /data/market.db
+      - key: TOKIO_WORKER_THREADS
+        value: '1'
+      - key: ANVIL_MAX_CONCURRENT_PROOFS
+        value: '1'
+      - key: ANVIL_PROCESS_TIMEOUT_SECS
+        value: '25'
+      - key: ANVIL_SOLVER_TIMEOUT_MS
+        value: '15000'
+      - key: ANVIL_PROCESS_MEMORY_MB
+        value: '384'
+      - key: ANVIL_CERTIFICATE_SECRET
+        generateValue: true
+      - key: ANVIL_CHECKOUT_DISABLED
+        value: '1'
+      - key: ANVIL_STRIPE_LIVE
+        value: '0'

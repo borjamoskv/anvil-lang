@@ -1,12 +1,12 @@
+use crate::engine::exergy;
 use clap::Subcommand;
 use colored::Colorize;
-use sqlx::sqlite::SqlitePool;
 
 #[derive(Subcommand)]
 pub enum KeyAction {
     /// Add a new exergy key
     Add {
-        /// Key ID (if not provided, one will be generated)
+        /// Secret key (if omitted, generate a random key and show it once)
         #[arg(short, long)]
         key: Option<String>,
         /// Owner identifier (e.g. username)
@@ -20,43 +20,35 @@ pub enum KeyAction {
     List,
     /// Revoke an exergy key
     Revoke {
-        /// Key ID to revoke
+        /// Key fingerprint from keys list, or the original secret
         key: String,
     },
 }
 
 pub async fn cmd_keys(action: KeyAction) {
-    let db_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite:anvil.db".to_string());
-    let pool = SqlitePool::connect(&db_url)
+    let pool = exergy::connect(None)
         .await
-        .expect("Failed to connect to database");
-    let _ = sqlx::query(
-        "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL;",
-    )
-    .execute(&pool)
-    .await;
+        .expect("Failed to initialize key database");
 
     match action {
         KeyAction::Add { key, owner, tier } => {
-            let key_id = key.unwrap_or_else(|| {
-                format!("anvil-{}-{}", owner, &uuid::Uuid::new_v4().to_string()[..8])
-            });
-            match sqlx::query("INSERT INTO exergy_keys (key_id, owner_id, tier) VALUES (?, ?, ?)")
-                .bind(&key_id)
-                .bind(&owner)
-                .bind(&tier)
-                .execute(&pool)
-                .await
-            {
-                Ok(_) => println!(
-                    "  {} Added key: {} (Owner: {}, Tier: {})",
-                    "✓".bright_green(),
-                    key_id,
-                    owner,
-                    tier
-                ),
-                Err(e) => eprintln!("  {} Failed to add key: {}", "✗".bright_red(), e),
+            let generated = key.is_none();
+            let key = key.unwrap_or_else(exergy::generate);
+            if let Err(e) = exergy::add(&pool, &key, &owner, &tier).await {
+                eprintln!("  {} Failed to add key: {}", "✗".bright_red(), e);
+                std::process::exit(1);
             }
+            println!(
+                "  {} Added key: {} (Owner: {}, Tier: {})",
+                "✓".bright_green(),
+                if generated {
+                    key
+                } else {
+                    exergy::fingerprint(&key)
+                },
+                owner,
+                tier
+            );
         }
         KeyAction::List => {
             let rows =
@@ -68,14 +60,17 @@ pub async fn cmd_keys(action: KeyAction) {
                 .expect("Failed to fetch keys");
 
             println!(
-                "  {:<30} {:<15} {:<15} {:<10}",
+                "  {:<71} {:<15} {:<15} {:<10}",
                 "KEY ID", "OWNER", "TIER", "STATUS"
             );
-            println!("  {}", "-".repeat(80));
+            println!("  {}", "-".repeat(116));
             for (key_id, owner_id, tier, status) in rows {
                 println!(
-                    "  {:<30} {:<15} {:<15} {:<10}",
-                    key_id.as_deref().unwrap_or("UNKNOWN"),
+                    "  {:<71} {:<15} {:<15} {:<10}",
+                    key_id
+                        .as_deref()
+                        .filter(|id| exergy::is_fingerprint(id))
+                        .unwrap_or("LEGACY (use original key to revoke)"),
                     owner_id,
                     tier.as_deref().unwrap_or("SOVEREIGN"),
                     status.as_deref().unwrap_or("ACTIVE")
@@ -83,14 +78,11 @@ pub async fn cmd_keys(action: KeyAction) {
             }
         }
         KeyAction::Revoke { key } => {
-            match sqlx::query("UPDATE exergy_keys SET status = 'REVOKED' WHERE key_id = ?")
-                .bind(&key)
-                .execute(&pool)
-                .await
-            {
-                Ok(_) => println!("  {} Revoked key: {}", "✓".bright_green(), key),
-                Err(e) => eprintln!("  {} Failed to revoke key: {}", "✗".bright_red(), e),
+            if let Err(e) = exergy::revoke(&pool, &key).await {
+                eprintln!("  {} Failed to revoke key: {}", "✗".bright_red(), e);
+                std::process::exit(1);
             }
+            println!("  {} Revoked key", "✓".bright_green());
         }
     }
 }

@@ -42,3 +42,13 @@ agents-archi-mvp/sdk-ts/node_modules/
 # Python bytecode
 __pycache__/
 *.pyc
+
+# Application builds pin both dependency graphs
+!/Cargo.lock
+!/services/proof-market/Cargo.lock
+*.db-wal
+*.db-shm
+proof-market.db
+.env
+.env.*
+!.env.example
