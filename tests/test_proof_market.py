@@ -15,6 +15,7 @@ MAX_JSON_BODY_BYTES = 50 * 1024 * 6 + 4 * 1024
 CARGO_METADATA_TIMEOUT_SECONDS = 30
 CARGO_BUILD_TIMEOUT_SECONDS = 600
 ORACLE_SHUTDOWN_TIMEOUT_SECONDS = 5
+ORACLE_PROCESS_TIMEOUT_SECONDS = 25
 
 SAFE_TRANSFER = (
     "fn transfer(mut sender_balance: u64, mut receiver_balance: u64, amount: u64) -> u64 "
@@ -139,6 +140,9 @@ class Oracle:
             env.pop(name, None)
         env["ANVIL_BIN"] = anvil_bin
         env["PROOF_MARKET_ADDR"] = f"127.0.0.1:{self.port}"
+        # Match the Render Blueprints so the CLI's shorter default cannot end a proof early.
+        env.setdefault("ANVIL_SOLVER_TIMEOUT_MS", "15000")
+        env.setdefault("ANVIL_PROCESS_TIMEOUT_SECS", str(ORACLE_PROCESS_TIMEOUT_SECONDS))
         for key, value in self.extra_env.items():
             if value is None:
                 env.pop(key, None)
@@ -196,7 +200,7 @@ def post_raw(base_url, data, content_type, path="/v1/prove"):
     )
 
     try:
-        with urllib.request.urlopen(req, timeout=20) as response:
+        with urllib.request.urlopen(req, timeout=ORACLE_PROCESS_TIMEOUT_SECONDS + 5) as response:
             return response.status, json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")

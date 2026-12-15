@@ -127,6 +127,23 @@ class CiRunnerTests(unittest.TestCase):
         self.assertEqual(get.call_count, 2)
         delay.assert_called_once_with(0.1)
 
+    def test_oracle_uses_render_timeouts_unless_the_caller_overrides_them(self) -> None:
+        with patch.dict(os.environ, {}, clear=True), \
+                patch("test_proof_market.anvil_binary", return_value="anvil"), \
+                patch("test_proof_market.proof_market_binary", return_value="proof-market"), \
+                patch("test_proof_market.subprocess.Popen") as launch, \
+                patch("test_proof_market.wait_for_oracle"), \
+                patch("test_proof_market.terminate_process"):
+            with Oracle({}):
+                env = launch.call_args.kwargs["env"]
+                self.assertEqual(env["ANVIL_SOLVER_TIMEOUT_MS"], "15000")
+                self.assertEqual(env["ANVIL_PROCESS_TIMEOUT_SECS"], "25")
+            os.environ["ANVIL_SOLVER_TIMEOUT_MS"] = "500"
+            with Oracle({"ANVIL_PROCESS_TIMEOUT_SECS": "2"}):
+                env = launch.call_args.kwargs["env"]
+                self.assertEqual(env["ANVIL_SOLVER_TIMEOUT_MS"], "500")
+                self.assertEqual(env["ANVIL_PROCESS_TIMEOUT_SECS"], "2")
+
     def test_oracle_reports_http_failure_and_cleans_up(self) -> None:
         process = MagicMock()
         process.poll.return_value = None
