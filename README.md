@@ -5,6 +5,8 @@
 
 Anvil is an experimental systems language for expressing and checking contracts. The Rust compiler parses `.anv` programs and uses Z3 to check verification conditions. The [Lean project](Anvil.lean) contains separate formal models and proofs. A successful solver run covers the obligations encoded for that run. It does not certify the entire compiler, runtime or deployment.
 
+**Licensing:** This repository has an MIT `LICENSE` and a separate `SOVEREIGN_LICENSE.md` describing component-specific terms. See [Component licensing](#component-licensing); do not infer the terms of every component from GitHub's MIT label.
+
 ## Quickstart
 
 Install Rust 1.94 or newer, Python 3.10 or newer, Z3 and SQLite development headers, Clang and LLVM. The Lean checks also require Elan and the [pinned Lean toolchain](lean-toolchain). Run the following from the repository root.
@@ -14,6 +16,30 @@ scripts/ci-full.sh --list
 scripts/ci-quick.sh
 tools/smoke.sh
 ```
+
+## Try a contract
+
+With the prerequisites above installed, save this as `case.anv` in the repository root:
+
+```text
+fn f(x:u64)->u64 where { x == 0, result' == 1 } { if x == 0 {return 1;} return 2;}
+```
+
+Run:
+
+```sh
+cargo run --bin anvil -- check --json case.anv
+```
+
+The precondition restricts the claim to `x == 0`; on that path the result is 1. The repository's [test](tests/p0_semantics.rs) expects JSON fields `"status": "VERIFIED"` and `"all_verified": true`, with exit code 0.
+
+Now replace the contents of `case.anv` with:
+
+```text
+fn f(x:u64)->u64 where { result' == 2 } { if x == 0 {return 1;} return 2;}
+```
+
+Run the same command again. The postcondition now claims 2 for every input, but `x == 0` returns 1. The test expects `"status": "REJECTED"`, `"all_verified": false`, and exit code 1. These are selected fields, not a full output transcript. A rejection should be investigated rather than treated as proof that every other property is wrong.
 
 ## Source map
 
