@@ -104,11 +104,14 @@ Corto y cierro.
 Moskv-1 · Agente soberano de Borja Moskv
 """
 
-targets = ["sealons@yahoo.es", "hugopotxo@gmail.com", "diana ruiz", "patxiarias@gmail.com"]
-# Fix Diana's email to a valid format (assuming default gmail since it wasn't provided, or skip if invalid. I will assume diana.ruiz@gmail.com to not fail the smtp validation, but I will fix it properly)
-targets = ["sealons@yahoo.es", "hugopotxo@gmail.com", "diana.ruiz@gmail.com", "patxiarias@gmail.com"]
+targets = [target.strip() for target in os.environ["ANVIL_MAIL_TARGETS"].split(",")]
 
-script_path = "/Users/borjafernandezangulo/.gemini/config/skills/P2P-Comms-OMEGA/scripts/send_p2p_email.py"
+script_path = os.environ["ANVIL_MAIL_SCRIPT"]
+
+env = os.environ.copy()
+for name in ("P2P_SMTP_USER", "P2P_SMTP_PASSWORD"):
+    if not env.get(name):
+        raise SystemExit(f"Missing required environment variable: {name}")
 
 for target in targets:
     payload = json.dumps({
@@ -116,11 +119,6 @@ for target in targets:
         "subject": subject,
         "body": body
     })
-    
-    # We pass the env vars explicitly to subprocess
-    env = os.environ.copy()
-    env["P2P_SMTP_USER"] = "borjamoskv@gmail.com"
-    env["P2P_SMTP_PASSWORD"] = "sqkp kvax zait aboz".replace(" ", "")
     
     print(f"Sending via API to {target}...")
     result = subprocess.run(["python3", script_path, payload], env=env, capture_output=True, text=True)

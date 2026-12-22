@@ -109,6 +109,11 @@ with tempfile.NamedTemporaryFile(mode='w', delete=False, suffix='.txt', encoding
     temp.write(body)
     temp_path = temp.name
 
+recipients = "\n".join(
+    f'        make new to recipient at end of to recipients with properties {{address:"{target.strip()}"}}'
+    for target in os.environ["ANVIL_MAIL_TARGETS"].split(",")
+)
+
 applescript_code = f'''
 set fp to open for access POSIX file "{temp_path}"
 set theBody to read fp as «class utf8»
@@ -118,10 +123,7 @@ tell application "Mail"
     activate
     set theMessage to make new outgoing message with properties {{subject:"{subject}", content:theBody, visible:true, sender:"borjamoskv@gmail.com"}}
     tell theMessage
-        make new to recipient at end of to recipients with properties {{address:"sealons@yahoo.es"}}
-        make new to recipient at end of to recipients with properties {{address:"hugopotxo@gmail.com"}}
-        make new to recipient at end of to recipients with properties {{address:"diana ruiz"}}
-        make new to recipient at end of to recipients with properties {{address:"patxiarias@gmail.com"}}
+{recipients}
         send
     end tell
 end tell

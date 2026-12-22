@@ -41,7 +41,9 @@ def type_unicode(text):
     time.sleep(0.05)
 
 def publish():
-    draft_path = "/Users/borjafernandezangulo/10_PROJECTS/anvil-lang/reports/substack_draft_david_dominguez.md"
+    if len(sys.argv) != 3:
+        sys.exit("Usage: publish_to_substack.py DRAFT_PATH SUBTITLE")
+    draft_path, subtitle = sys.argv[1:]
     if not os.path.exists(draft_path):
         print(f"Error: {draft_path} no existe.")
         sys.exit(1)
@@ -60,7 +62,6 @@ def publish():
             body_lines.append(line)
             
     body = "".join(body_lines).strip()
-    subtitle = "Cómo los modelos de simulación entran en cortocircuito cognitivo ante el mínimo input de la realidad fiscal y técnica."
 
     print("Abriendo Google Chrome en la URL de nuevo post de Substack...")
     # Usar AppleScript para activar Chrome y abrir la URL (no requiere permisos de keystroke)
