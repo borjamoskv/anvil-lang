@@ -66,6 +66,9 @@ jobs:
         lean --version
         lake --version
 
+    - name: Reject embedded mail data
+      run: python3 -m unittest tests/test_no_embedded_mail_data.py
+
     - name: Run Quick Checks
       run: scripts/ci-quick.sh
 

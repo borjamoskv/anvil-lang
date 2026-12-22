@@ -16,8 +16,8 @@ from _cortex_common import BANNER
 # --- Config ---
 GMAIL_USER = os.environ.get("GMAIL_USER", "moskvtoken@gmail.com")
 GMAIL_APP_PASSWORD = os.environ.get("GMAIL_APP_PASSWORD", "")
-WATCH_SENDER = "sealons@yahoo.es"
-WATCH_NAME = "Sergio Alonso"
+WATCH_SENDER = os.environ["ANVIL_WATCH_SENDER"]
+WATCH_NAME = os.environ.get("ANVIL_WATCH_NAME", WATCH_SENDER)
 CHECK_INTERVAL_SECONDS = 60  # Check every 60 seconds
 SEEN_IDS_FILE = os.path.expanduser("~/.cortex_mail_sentinel_seen.txt")
 

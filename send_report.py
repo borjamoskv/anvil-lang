@@ -12,7 +12,6 @@ import subprocess
 import datetime
 
 DB_PATH = "anvil.db"
-DEFAULT_RECIPIENT = "sealons@yahoo.es"
 
 def get_ledger_summary(conn):
     cursor = conn.cursor()
@@ -117,10 +116,12 @@ def send_via_applescript(to_address, subject, body):
 
 def main():
     parser = argparse.ArgumentParser(description="Send C5-REAL compiler telemetry reports via Apple Mail.")
-    parser.add_argument("-t", "--to", default=DEFAULT_RECIPIENT, help="Recipient email address")
+    parser.add_argument("-t", "--to", help="Recipient email address")
     parser.add_argument("-s", "--subject", default="[C5-REAL] Anvil Ledger & Telemetry Report", help="Email subject")
     parser.add_argument("--stdout-only", action="store_true", help="Print report to console without sending email")
     args = parser.parse_args()
+    if not args.stdout_only and not args.to:
+        parser.error("--to is required unless --stdout-only is set")
     
     if not os.path.exists(DB_PATH):
         print(f"[✗] Database not found at {DB_PATH}. Run compiler check or build first.", file=sys.stderr)

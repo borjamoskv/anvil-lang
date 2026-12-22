@@ -1,8 +1,9 @@
+import os
 import time
 import subprocess
 
 POLL_INTERVAL = 30
-SENDER = "sealons@yahoo.es"
+SENDER = os.environ["ANVIL_WATCH_SENDER"]
 
 APPLE_SCRIPT_CHECK = """
 tell application "Mail"
